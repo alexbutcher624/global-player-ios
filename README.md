@@ -1,58 +1,23 @@
-# Global Player — iOS & iPadOS (v1.0.0)
+# Global Player for iOS & iPadOS (v2.0.0)
 
-Native SwiftUI media player for **iPhone & iPad** (iOS/iPadOS 16+), mirroring Global Player's Android v5.0.0 design, **Plus Jakarta Sans** typography, **14 Studio themes**, **Auto Picture-in-Picture (PiP)**, **strictly scoped search**, **IPTV/Xtream/M3U**, **on-device Video & Audio Compressor**, and **Private Vault**.
+Native SwiftUI media player for iPhone & iPad (`iOS 16.0+`), engineered with a **dual playback engine**:
 
-> **Developer:** `Developed by Gautam Jangid .`  
-> **Telegram:** [@Gautamkumar718](https://t.me/Gautamkumar718)  
-> Global Player is a media player only and does not provide any content.
+- **Built-in VLCKit 3.6.6 (`libVLC` + `FFmpeg`)** — plays MKV, AVI, MPEG-TS (`.ts`), FLV, WMV, WebM, MOV, FLAC, Opus, OGG, AC3, E-AC3, DTS, WMA, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP, and IPTV playlists directly inside the app with real **10-band EQ**, **up to 200% volume boost**, custom HTTP headers (`User-Agent`, `Referer`, `Cookie`), proxy support, hardware decoding toggle, deinterlacing, audio/subtitle sync delay, and frame snapshots.
+- **Native Apple `AVPlayer` + `AVPictureInPictureController`** — plays Photo Library videos, Device Music Library songs, MP4/MOV/M4V, and FairPlay HLS with smooth hardware **Auto-PiP**.
 
----
+## Key Features
+- **Automatic Device Media Detection**: Photo Library videos (`PHAsset`), Device Music Library local songs (`MPMediaQuery`), persistent security-scoped Linked Folders (Files app / iCloud Drive), and sandbox `Documents/`.
+- **IPTV & Streams**: M3U/M3U8 & Xtream Codes with automatic `.ts` ↔ `.m3u8` live fallback, `#KODIPROP` & `#EXTVLCOPT` parsing, pipe-syntax header parsing (`url|User-Agent=...&Referer=...`), Series episodes, XMLTV EPG viewer, Favorites, and SMB/FTP/SFTP/WebDAV quick launcher.
+- **Pro Video Player**: Live `VLC` / `AVPlayer` engine switcher, pinned subtitles outside zoom/pan, unified swipe gestures (brightness / volume boost 200% / seek / pinch-zoom / long-press 2×), customizable shortcut pills, A–B repeat, loop modes, sleep timer, and Kids Lock.
+- **Tools**: Video & Audio Compressor (`AVAssetExportSession`), Private Vault (Face ID + SHA-256 PIN), 10-band VLC Equalizer, Scoped Search with prefix-free history, 14 Studio themes + Adaptive/Dark/Light/AMOLED with **Plus Jakarta Sans**.
 
-## How to Build the Unsigned `.ipa` (for ESign, LiveContainer & SideStore)
+## Honest iOS Platform Notes
+- **DRM (Widevine L1 / PlayReady)**: Apple does not provide Widevine L1 or PlayReady hardware CDMs/TEEs on iOS/iPadOS. FairPlay HLS is supported natively via `AVPlayer`. ClearKey metadata is parsed and displayed in Stream Diagnostics; libVLC 3.6 does not ship a full W3C CENC ClearKey CDM for encrypted DASH segments.
+- **PiP**: Native Apple Picture-in-Picture works in `AVPlayer` mode; `VLC/FFmpeg` playback supports continuous background audio and lock-screen controls.
+- **App Sandbox**: iOS requires explicit permission for Photos, Music Library, and external folders (linked once via Files app and auto-rescanned on launch).
 
-This source package was created on an Ubuntu Linux VM without macOS/Xcode/Apple iOS SDK, so it includes a ready-to-run **free GitHub Actions (`macos-15`) workflow** that compiles the real native `arm64` unsigned `.ipa` automatically:
+## Credits
+**Developed by Gautam Jangid .**
+Contact & support open source on Telegram: [@Gautamkumar718](https://t.me/Gautamkumar718)
 
-1. Create a new GitHub repository (public or private) and upload/push the contents of this folder (including `.github/workflows/build-unsigned-ipa.yml`).
-2. Open the **Actions** tab → select **Build Unsigned iOS IPA** → click **Run workflow** (also runs automatically on push to `main`/`master`).
-3. Download the **`GlobalPlayer-iOS-unsigned`** artifact, unzip it to get **`GlobalPlayer-iOS-unsigned.ipa`**, and install/sign it with **ESign**, **LiveContainer**, or **SideStore**.
-
-### Build locally on a Mac with Xcode 16+
-```bash
-brew install xcodegen
-xcodegen generate
-open GlobalPlayer.xcodeproj
-```
-Or build an unsigned `.ipa` from the terminal:
-```bash
-xcodebuild clean build \
-  -project GlobalPlayer.xcodeproj \
-  -scheme GlobalPlayer \
-  -configuration Release \
-  -sdk iphoneos \
-  -arch arm64 \
-  -derivedDataPath build/DerivedData \
-  CODE_SIGNING_ALLOWED=NO \
-  CODE_SIGNING_REQUIRED=NO \
-  CODE_SIGN_IDENTITY=""
-mkdir -p Payload
-cp -R build/DerivedData/Build/Products/Release-iphoneos/GlobalPlayer.app Payload/GlobalPlayer.app
-zip -qry GlobalPlayer-iOS-unsigned.ipa Payload
-```
-
----
-
-## Features
-
-- **Universal iPhone & iPad UI:** Adaptive `NavigationSplitView` sidebar on iPadOS, frosted floating tab bar + `MiniPlayerBar` on iPhone.
-- **14 Studio Themes + 2×2 Mode Cards:** Adaptive, Dark, Light, **AMOLED Black (`#000000`)**, Crimson (default), Gold, Emerald, Velvet, Copper, Mono, Rose, Teal, Indigo, Sky, Cobalt, Mint, Coral, Lavender.
-- **Bundled Plus Jakarta Sans** (Regular, Medium, SemiBold, Bold, ExtraBold).
-- **Seamless Auto Picture-in-Picture (PiP) & Background Audio:** `AVPictureInPictureController` with `canStartPictureInPictureAutomaticallyFromInline` and dedicated PiP settings.
-- **Full Video Player:** Horizontal swipe-to-seek, brightness/volume vertical swipes (swappable), pinch zoom & pan, double-tap seek, long-press 2× speed boost, **pinned SRT/VTT subtitle overlay** (never shifts on zoom/pan), customizable top-bar shortcuts + live **Customise** dialog, `CinemaSeekBar`, Loop (`Off`/`One`/`All`), A–B repeat, Mirror, Night Dim, Screenshot, Sleep Timer, Kids Lock, Quality/Audio/Subtitle pickers.
-- **Strictly Scoped Search:** Videos searches only local videos; Music searches only local music; Live TV searches only playlists/VOD; Streams searches only saved streams; More → Global Search searches all with filter chips. Clean search history (no partial prefixes like `"O"`, `"Od"`, `"Ody"`).
-- **On-Device Video & Audio Compressor:** Built with `AVAssetExportSession` (`480p`, `720p`, `1080p`, `HEVC 1080p`, `Audio M4A`), progress bar, cancel, savings %, Save to Photos & Share.
-- **IPTV, M3U & Xtream Codes:** M3U URL parser, Xtream Live/Movies/Series + Seasons/Episodes picker, 120-item paginated filtering, XMLTV EPG parser, custom HTTP headers & Proxy settings (`HTTP`/`SOCKS5`).
-- **Private Vault:** Face ID / Touch ID (`LAContext`) + SHA-256 PIN lock with backup-excluded sandbox storage.
-- **About Page:** Exact credit, **Contact Developer (`@Gautamkumar718`)** and **Support Open-Source Development** donation button via Telegram.
-
-## Format Compatibility Note
-Uses native Apple **AVFoundation** (`AVPlayer` / `AVAssetExportSession`) so CI builds cleanly without external binary pods. Supports **MP4, MOV, M4V, HLS (`.m3u8`), FairPlay DRM, AAC, ALAC, FLAC, MP3, WAV**, and external **SRT/WebVTT** captions. Legacy containers such as **MKV/AVI/WMV** may require remuxing to MP4/MOV on iOS.
+*Global Player is a media player only and does not provide any content.*

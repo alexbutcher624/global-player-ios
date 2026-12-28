@@ -1,349 +1,389 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
+// MARK: - IPTV Playlists View (VLC Engine + .ts/.m3u8 Fallback + DRM Badges)
 struct IptvView: View {
     @Environment(\.gpPalette) private var p
     @EnvironmentObject private var store: AppStore
-    @ObservedObject var engine: PlayerEngine
 
-    @State private var selectedKind: ContentKind = .live
-    @State private var selectedGroup = "All"
-    @State private var filterQuery = ""
-    @State private var displayLimit = 120
-    @State private var showAddPlaylist = false
+    @State private var selectedKind: IptvKind = .live
+    @State private var selectedGroup: String = "All"
+    @State private var favoritesOnly = false
+    @State private var pageLimit = 120
+    @State private var isLoading = false
+    @State private var errorMsg: String? = nil
+    @State private var showAddSheet = false
     @State private var showSearch = false
-    @State private var isSyncing = false
-    @State private var syncStatus: String? = nil
-    @State private var selectedSeries: IptvChannel? = nil
-    @State private var episodes: [XtreamEpisode] = []
-    @State private var loadingEpisodes = false
+    @State private var showEpg = false
+    @State private var selectedSeries: PlaylistItem? = nil
+    @State private var showM3uFilePicker = false
 
-    private var playlistChannels: [IptvChannel] {
-        guard let pl = store.activePlaylist else { return [] }
-        return store.cachedChannels.filter { $0.playlistId == pl.id && $0.kind == selectedKind }
+    private var activeSource: IptvSource? {
+        store.iptvSources.first { $0.id == store.activeIptvSourceId } ?? store.iptvSources.first
+    }
+
+    private var kindItems: [PlaylistItem] {
+        var base = store.iptvItems.filter { $0.kind == selectedKind }
+        if favoritesOnly { base = base.filter { store.iptvFavorites.contains($0.id) } }
+        return base
     }
 
     private var groups: [String] {
-        let g = Set(playlistChannels.map { $0.groupTitle }).sorted()
-        return ["All"] + g
+        let unique = Set(kindItems.map { $0.group })
+        return ["All"] + unique.sorted()
     }
 
-    private var filtered: [IptvChannel] {
-        var list = playlistChannels
-        if selectedGroup != "All" {
-            list = list.filter { $0.groupTitle == selectedGroup }
-        }
-        let q = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty {
-            list = list.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.groupTitle.localizedCaseInsensitiveContains(q) }
-        }
-        return list
+    private var displayedItems: [PlaylistItem] {
+        let filtered = selectedGroup == "All" ? kindItems : kindItems.filter { $0.group == selectedGroup }
+        return Array(filtered.prefix(pageLimit))
+    }
+
+    private var totalFilteredCount: Int {
+        selectedGroup == "All" ? kindItems.count : kindItems.filter { $0.group == selectedGroup }.count
     }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if store.playlists.isEmpty {
-                    EmptyStateView(
-                        icon: "tv",
-                        title: "No IPTV Playlists Added",
-                        subtitle: "Add an M3U/M3U8 playlist URL or Xtream Codes account to browse Live TV, Movies, and Series.",
-                        actionTitle: "Add Playlist",
-                        action: { showAddPlaylist = true }
-                    )
-                } else {
-                    // Playlist switcher bar
-                    HStack {
-                        Menu {
-                            ForEach(store.playlists) { pl in
-                                Button {
-                                    store.settings.activePlaylistId = pl.id
-                                    selectedGroup = "All"
-                                    displayLimit = 120
-                                } label: {
-                                    Label(pl.name, systemImage: store.activePlaylist?.id == pl.id ? "checkmark" : "tv")
+            ZStack {
+                p.background.ignoresSafeArea()
+                VStack(spacing: 10) {
+                    // Source Switcher Strip
+                    if !store.iptvSources.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(store.iptvSources) { src in
+                                    GpPillChip(
+                                        title: src.name,
+                                        icon: src.type == .xtream ? "server.rack" : "list.bullet.rectangle",
+                                        selected: activeSource?.id == src.id
+                                    ) {
+                                        store.activeIptvSourceId = src.id
+                                        store.loadCachedIptv()
+                                        selectedGroup = "All"
+                                        pageLimit = 120
+                                    }
+                                    .contextMenu {
+                                        Button { Task { await refreshSource(src) } } label: {
+                                            Label("Refresh Playlist", systemImage: "arrow.clockwise")
+                                        }
+                                        Button(role: .destructive) { store.removeIptvSource(src) } label: {
+                                            Label("Delete", systemImage: "trash")
+                                        }
+                                    }
                                 }
                             }
-                            Divider()
-                            if let cur = store.activePlaylist {
-                                Button("Sync Now", systemImage: "arrow.clockwise") { syncPlaylist(cur, kind: selectedKind) }
-                                Button("Delete Playlist", systemImage: "trash", role: .destructive) { store.removePlaylist(cur) }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(store.activePlaylist?.name ?? "Playlist").font(GpFont.bold(14)).foregroundColor(p.textPrimary)
-                                Image(systemName: "chevron.down").font(.caption).foregroundColor(p.accent)
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(p.surfaceHigh)
-                            .clipShape(Capsule())
-                        }
-                        Spacer()
-                        if isSyncing {
-                            ProgressView().tint(p.accent)
-                        } else {
-                            Text("\(filtered.count) items").font(GpFont.medium(12)).foregroundColor(p.textSecondary)
-                        }
-                    }
-                    .padding(.horizontal)
-                    .padding(.top, 6)
-
-                    Picker("Kind", selection: $selectedKind) {
-                        Text("Live TV").tag(ContentKind.live)
-                        Text("Movies").tag(ContentKind.movie)
-                        Text("Series").tag(ContentKind.series)
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal)
-                    .padding(.vertical, 8)
-                    .onChange(of: selectedKind) { newKind in
-                        selectedGroup = "All"
-                        displayLimit = 120
-                        if let pl = store.activePlaylist, pl.type == .xtream, playlistChannels.isEmpty {
-                            syncPlaylist(pl, kind: newKind)
+                            .padding(.horizontal, 16)
                         }
                     }
 
-                    // Instant local filter
-                    HStack {
-                        Image(systemName: "magnifyingglass").foregroundColor(p.textSecondary)
-                        TextField("Filter \(selectedKind.rawValue)…", text: $filterQuery).font(GpFont.regular(13.5))
-                        if !filterQuery.isEmpty {
-                            Button { filterQuery = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(p.textSecondary) }
-                        }
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(p.surfaceHigh)
-                    .clipShape(Capsule())
-                    .padding(.horizontal)
-
-                    // Group chips
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    // Kind Switcher (Live / Movies / Series / Favorites)
+                    if !store.iptvItems.isEmpty {
                         HStack(spacing: 8) {
-                            ForEach(groups.prefix(40), id: \.self) { g in
-                                Button {
-                                    selectedGroup = g
-                                    displayLimit = 120
-                                } label: {
-                                    Text(g).font(GpFont.semibold(12))
-                                        .padding(.horizontal, 12).padding(.vertical, 5)
-                                        .background(selectedGroup == g ? p.accent : p.surfaceHigh)
-                                        .foregroundColor(selectedGroup == g ? p.onAccent : p.textPrimary)
-                                        .clipShape(Capsule())
-                                }
+                            GpPillChip(title: "Live", selected: selectedKind == .live) { selectedKind = .live; selectedGroup = "All"; pageLimit = 120 }
+                            GpPillChip(title: "Movies", selected: selectedKind == .movie) { selectedKind = .movie; selectedGroup = "All"; pageLimit = 120 }
+                            GpPillChip(title: "Series", selected: selectedKind == .series) { selectedKind = .series; selectedGroup = "All"; pageLimit = 120 }
+                            Spacer()
+                            GpIconCircleButton(
+                                icon: favoritesOnly ? "heart.fill" : "heart",
+                                size: 34,
+                                tint: favoritesOnly ? p.liveRed : p.textSecondary
+                            ) {
+                                favoritesOnly.toggle()
                             }
                         }
-                        .padding(.horizontal)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, 16)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 7) {
+                                ForEach(groups.prefix(40), id: \.self) { grp in
+                                    GpPillChip(title: grp, selected: selectedGroup == grp) {
+                                        selectedGroup = grp
+                                        pageLimit = 120
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
                     }
 
-                    if let status = syncStatus {
-                        Text(status).font(GpFont.medium(11.5)).foregroundColor(p.textSecondary).padding(.bottom, 4)
-                    }
-
-                    if filtered.isEmpty && !isSyncing {
+                    if isLoading {
+                        VStack(spacing: 12) {
+                            ProgressView().tint(p.accent).scaleEffect(1.2)
+                            Text("Loading playlist…").font(GpFont.medium(13.5)).foregroundColor(p.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let err = errorMsg {
                         EmptyStateView(
-                            icon: "tray",
-                            title: "No \(selectedKind.rawValue) cached",
-                            subtitle: "Tap Sync to load items from this playlist.",
-                            actionTitle: "Sync Now",
-                            action: { if let pl = store.activePlaylist { syncPlaylist(pl, kind: selectedKind) } }
+                            icon: "wifi.exclamationmark",
+                            title: "Playlist Error",
+                            subtitle: err,
+                            actionTitle: "Add Source",
+                            action: { showAddSheet = true }
+                        )
+                    } else if store.iptvSources.isEmpty {
+                        EmptyStateView(
+                            icon: "tv.and.mediabox",
+                            title: "IPTV Playlists",
+                            subtitle: "Add an M3U/M3U8 link, local playlist file, or Xtream Codes server. Powered by built-in libVLC/FFmpeg with automatic .ts ↔ .m3u8 fallback & header support.",
+                            actionTitle: "Add Playlist",
+                            action: { showAddSheet = true },
+                            secondaryTitle: "Import M3U",
+                            secondaryAction: { showM3uFilePicker = true }
+                        )
+                    } else if displayedItems.isEmpty {
+                        EmptyStateView(
+                            icon: "rectangle.stack",
+                            title: "No Items Here",
+                            subtitle: "Try switching category, turning off Favorites filter, or refreshing this playlist."
                         )
                     } else {
-                        List {
-                            let visible = Array(filtered.prefix(displayLimit))
-                            ForEach(visible) { ch in
-                                Button {
-                                    if ch.kind == .series, let pl = store.activePlaylist, let sid = ch.seriesId {
-                                        selectedSeries = ch
-                                        loadEpisodes(playlist: pl, seriesId: sid)
-                                    } else {
-                                        playChannel(ch)
-                                    }
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 8).fill(p.surfaceHigh).frame(width: 44, height: 44)
-                                            Image(systemName: ch.kind == .live ? "tv" : (ch.kind == .movie ? "film" : "square.stack"))
-                                                .foregroundColor(p.accent)
-                                        }
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(ch.name).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
-                                            Text(ch.groupTitle).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
-                                        }
-                                        Spacer()
-                                        if ch.kind == .live { BadgePill(text: "LIVE", color: p.liveRed) }
-                                    }
+                        ScrollView {
+                            LazyVStack(spacing: 9) {
+                                ForEach(displayedItems) { item in
+                                    iptvRow(item)
                                 }
-                            }
-                            if filtered.count > displayLimit {
-                                Button("Load More (\(filtered.count - displayLimit) remaining)") {
-                                    displayLimit += 120
+                                if displayedItems.count < totalFilteredCount {
+                                    Button {
+                                        pageLimit += 120
+                                    } label: {
+                                        Text("Load More (\(totalFilteredCount - displayedItems.count) remaining)")
+                                            .font(GpFont.semibold(13.5))
+                                            .foregroundColor(p.accent)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 12)
+                                            .gpCard()
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .font(GpFont.semibold(13))
-                                .foregroundColor(p.accent)
+                                Spacer(minLength: 96)
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
                         }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
-                        .padding(.bottom, 90)
+                        .refreshable {
+                            if let src = activeSource { await refreshSource(src) }
+                        }
                     }
                 }
+                .padding(.top, 4)
             }
-            .background(p.background.ignoresSafeArea())
-            .navigationTitle("Live TV")
+            .navigationTitle("IPTV")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button { showSearch = true } label: { Image(systemName: "magnifyingglass") }
-                    if let cur = store.activePlaylist {
-                        Button { syncPlaylist(cur, kind: selectedKind) } label: { Image(systemName: "arrow.clockwise") }
+                    Button { showSearch = true } label: {
+                        Image(systemName: "magnifyingglass").font(.system(size: 15.5, weight: .semibold)).foregroundColor(p.textPrimary)
                     }
-                    Button { showAddPlaylist = true } label: { Image(systemName: "plus.circle") }
-                }
-            }
-            .sheet(isPresented: $showSearch) { ScopedSearchView(initialScope: .iptv, engine: engine) }
-            .sheet(isPresented: $showAddPlaylist) { AddPlaylistSheet { pl in
-                store.playlists.append(pl)
-                store.settings.activePlaylistId = pl.id
-                syncPlaylist(pl, kind: .live)
-            } }
-            .sheet(item: $selectedSeries) { series in
-                NavigationStack {
-                    List {
-                        if loadingEpisodes {
-                            HStack { ProgressView(); Text("Loading episodes…") }
-                        } else if episodes.isEmpty {
-                            Text("No episodes returned for this series.").foregroundColor(p.textSecondary)
-                        } else {
-                            ForEach(episodes) { ep in
-                                Button {
-                                    selectedSeries = nil
-                                    let media = MediaItemModel(
-                                        id: ep.id, urlString: ep.streamUrl,
-                                        title: "\(series.name) · S\(ep.season)E\(ep.episodeNum) \(ep.title)",
-                                        subtitle: series.groupTitle, folderName: series.name,
-                                        fileExtension: ep.containerExtension, durationSec: 0, sizeBytes: 0,
-                                        width: 0, height: 0, dateAdded: Date(), isMusic: false, artworkURL: series.logoUrl
-                                    )
-                                    engine.playQueue([media], startIndex: 0)
-                                    store.presentVideoPlayer = true
-                                } label: {
-                                    VStack(alignment: .leading) {
-                                        Text("S\(ep.season) E\(ep.episodeNum) · \(ep.title)").font(GpFont.semibold(14))
-                                        Text(ep.containerExtension.uppercased()).font(.caption).foregroundColor(.secondary)
-                                    }
-                                }
-                            }
+                    if !store.epgEntries.isEmpty {
+                        Button { showEpg = true } label: {
+                            Image(systemName: "calendar").font(.system(size: 15.5, weight: .semibold)).foregroundColor(p.textPrimary)
                         }
                     }
-                    .navigationTitle(series.name)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Close") { selectedSeries = nil } } }
-                }
-            }
-        }
-    }
-
-    private func playChannel(_ ch: IptvChannel) {
-        var headers: [String: String] = [:]
-        if !ch.userAgent.isEmpty { headers["User-Agent"] = ch.userAgent }
-        if !ch.referer.isEmpty { headers["Referer"] = ch.referer }
-        let media = MediaItemModel(
-            id: ch.id, urlString: ch.streamUrl, title: ch.name,
-            subtitle: ch.groupTitle, folderName: ch.groupTitle,
-            fileExtension: ch.containerExtension ?? "m3u8", durationSec: 0, sizeBytes: 0,
-            width: 0, height: 0, dateAdded: Date(), isMusic: false,
-            artworkURL: ch.logoUrl, customHeaders: headers, isLive: ch.kind == .live
-        )
-        engine.playQueue([media], startIndex: 0)
-        store.presentVideoPlayer = true
-    }
-
-    private func syncPlaylist(_ pl: IptvPlaylist, kind: ContentKind) {
-        isSyncing = true
-        syncStatus = "Syncing \(pl.name)…"
-        Task {
-            let session = store.makeURLSession()
-            do {
-                switch pl.type {
-                case .m3uUrl:
-                    guard let url = URL(string: pl.url) else { throw URLError(.badURL) }
-                    let (data, _) = try await session.data(from: url)
-                    let text = String(data: data, encoding: .utf8) ?? ""
-                    let parsed = M3uParser.parse(content: text, playlistId: pl.id)
-                    await MainActor.run {
-                        store.replaceChannels(for: pl.id, kind: nil, with: parsed)
-                        syncStatus = "Synced \(parsed.count) items"
-                        isSyncing = false
-                    }
-                case .xtream:
-                    let client = XtreamClient(session: session)
-                    let items = try await client.fetchChannels(playlist: pl, kind: kind)
-                    await MainActor.run {
-                        store.replaceChannels(for: pl.id, kind: kind, with: items)
-                        syncStatus = "Synced \(items.count) \(kind.rawValue) items"
-                        isSyncing = false
+                    Menu {
+                        Button { showAddSheet = true } label: { Label("Add M3U URL / Xtream Codes", systemImage: "plus.circle") }
+                        Button { showM3uFilePicker = true } label: { Label("Import Local M3U File", systemImage: "doc.badge.plus") }
+                        if let src = activeSource {
+                            Button { Task { await refreshSource(src) } } label: { Label("Refresh Active Playlist", systemImage: "arrow.clockwise") }
+                        }
+                    } label: {
+                        Image(systemName: "plus").font(.system(size: 17, weight: .semibold)).foregroundColor(p.textPrimary)
                     }
                 }
-            } catch {
-                await MainActor.run {
-                    syncStatus = "Sync failed: \(error.localizedDescription)"
-                    isSyncing = false
+            }
+            .sheet(isPresented: $showAddSheet) {
+                AddIptvSourceSheet { newSrc in
+                    store.iptvSources.append(newSrc)
+                    store.activeIptvSourceId = newSrc.id
+                    Task { await refreshSource(newSrc) }
+                }
+            }
+            .sheet(isPresented: $showM3uFilePicker) {
+                DocumentPicker(types: [.plainText, .data], allowsMultipleSelection: false) { urls in
+                    guard let u = urls.first else { return }
+                    let scoped = u.startAccessingSecurityScopedResource()
+                    defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+                    if let content = (try? String(contentsOf: u, encoding: .utf8)) ?? (try? String(contentsOf: u, encoding: .isoLatin1)) {
+                        let src = IptvSource(name: u.deletingPathExtension().lastPathComponent, type: .m3uFile, urlOrPath: u.lastPathComponent)
+                        store.iptvSources.append(src)
+                        let res = M3uParser.parse(content: content, sourceId: src.id)
+                        store.saveIptvCache(sourceId: src.id, items: res.items)
+                        store.showToast("Loaded \(res.items.count) items")
+                    }
+                }
+            }
+            .sheet(isPresented: $showSearch) { ScopedSearchView(initialScope: .iptv) }
+            .sheet(isPresented: $showEpg) { EpgView() }
+            .sheet(item: $selectedSeries) { series in
+                if let src = activeSource {
+                    SeriesEpisodesSheet(source: src, series: series)
                 }
             }
         }
     }
 
-    private func loadEpisodes(playlist: IptvPlaylist, seriesId: String) {
-        loadingEpisodes = true
-        episodes = []
-        Task {
-            let client = XtreamClient(session: store.makeURLSession())
-            let list = (try? await client.fetchSeriesEpisodes(playlist: playlist, seriesId: seriesId)) ?? []
-            await MainActor.run {
-                episodes = list
-                loadingEpisodes = false
+    private func iptvRow(_ item: PlaylistItem) -> some View {
+        Button {
+            if item.kind == .series {
+                selectedSeries = item
+            } else {
+                let queue = displayedItems.filter { $0.kind != .series }.map { $0.toMediaItem() }
+                store.openVideo(item.toMediaItem(), queue: queue)
             }
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(p.surfaceHigh)
+                        .frame(width: 56, height: 42)
+                    if let logo = item.logoUrl, let url = URL(string: logo) {
+                        AsyncImage(url: url) { phase in
+                            if let img = phase.image {
+                                img.resizable().scaledToFit().padding(4)
+                            } else {
+                                Image(systemName: item.kind == .live ? "tv" : "film").foregroundColor(p.textTertiary)
+                            }
+                        }
+                    } else {
+                        Image(systemName: item.kind == .live ? "tv" : (item.kind == .movie ? "film" : "tv.fill"))
+                            .foregroundColor(p.textTertiary)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title)
+                        .font(GpFont.semibold(14))
+                        .foregroundColor(p.textPrimary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(item.group)
+                            .font(GpFont.regular(11.5))
+                            .foregroundColor(p.textSecondary)
+                            .lineLimit(1)
+                        if let badge = item.drmBadge {
+                            BadgePill(text: badge, color: item.drmInfo?.isSupportedNativelyOnIOS == true ? p.success : p.warning, textColor: .black)
+                        }
+                        if item.kind == .live {
+                            BadgePill(text: "LIVE", color: p.liveRed)
+                        }
+                        if let r = item.rating, !r.isEmpty, r != "0" {
+                            Text("★ \(r)").font(GpFont.semibold(10.5)).foregroundColor(p.warning)
+                        }
+                    }
+                }
+                Spacer()
+                Button {
+                    store.toggleFavorite(item.id)
+                } label: {
+                    Image(systemName: store.iptvFavorites.contains(item.id) ? "heart.fill" : "heart")
+                        .font(.system(size: 15))
+                        .foregroundColor(store.iptvFavorites.contains(item.id) ? p.liveRed : p.textTertiary)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(10)
+            .gpCard()
         }
+        .buttonStyle(.plain)
+    }
+
+    private func refreshSource(_ source: IptvSource) async {
+        isLoading = true
+        errorMsg = nil
+        do {
+            let session = store.makeNetworkSession()
+            if source.type == .xtream {
+                let items = try await XtreamClient.fetchAll(
+                    source: source,
+                    session: session,
+                    preferredExt: source.preferredLiveExt == .auto ? store.xtreamLiveExt : source.preferredLiveExt
+                )
+                store.saveIptvCache(sourceId: source.id, items: items)
+                store.showToast("Loaded \(items.count) Xtream items")
+            } else if source.type == .m3uUrl {
+                guard let url = URL(string: source.urlOrPath.trimmingCharacters(in: .whitespaces)) else {
+                    throw NSError(domain: "IPTV", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid M3U URL."])
+                }
+                var req = URLRequest(url: url)
+                req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/2.0)", forHTTPHeaderField: "User-Agent")
+                let (data, _) = try await session.data(for: req)
+                guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                    throw NSError(domain: "IPTV", code: -2, userInfo: [NSLocalizedDescriptionKey: "Could not decode playlist text."])
+                }
+                let parsed = M3uParser.parse(content: text, sourceId: source.id)
+                store.saveIptvCache(sourceId: source.id, items: parsed.items)
+                store.showToast("Loaded \(parsed.items.count) channels")
+                if let epgUrlStr = parsed.epgUrl, let epgUrl = URL(string: epgUrlStr),
+                   let (epgData, _) = try? await session.data(from: epgUrl) {
+                    store.epgEntries = XmltvParser.parse(data: epgData)
+                }
+            }
+        } catch {
+            errorMsg = error.localizedDescription
+        }
+        isLoading = false
     }
 }
 
-private struct AddPlaylistSheet: View {
+struct AddIptvSourceSheet: View {
+    @Environment(\.gpPalette) private var p
     @Environment(\.dismiss) private var dismiss
+    var onAdd: (IptvSource) -> Void
+
+    @State private var mode = 0 // 0 = M3U URL, 1 = Xtream
     @State private var name = ""
-    @State private var type: PlaylistType = .m3uUrl
     @State private var url = ""
     @State private var username = ""
     @State private var password = ""
-    let onAdd: (IptvPlaylist) -> Void
+    @State private var preferredExt: XtreamLiveExt = .auto
 
     var body: some View {
         NavigationStack {
             Form {
-                Picker("Type", selection: $type) {
-                    ForEach(PlaylistType.allCases) { t in Text(t.label).tag(t) }
-                }.pickerStyle(.segmented)
-                TextField("Playlist Name", text: $name)
-                TextField(type == .m3uUrl ? "M3U / M3U8 URL" : "Server URL (http://host:port)", text: $url)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                if type == .xtream {
-                    TextField("Username", text: $username).textInputAutocapitalization(.never)
-                    SecureField("Password", text: $password)
+                Picker("Type", selection: $mode) {
+                    Text("M3U / M3U8 URL").tag(0)
+                    Text("Xtream Codes").tag(1)
+                }
+                .pickerStyle(.segmented)
+
+                Section("Playlist Info") {
+                    TextField("Name (e.g. Home IPTV)", text: $name)
+                    TextField(mode == 0 ? "https://example.com/playlist.m3u8" : "http://server.example.com:8080", text: $url)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+                if mode == 1 {
+                    Section("Xtream Credentials") {
+                        TextField("Username", text: $username)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        SecureField("Password", text: $password)
+                        Picker("Live Container", selection: $preferredExt) {
+                            ForEach(XtreamLiveExt.allCases) { e in Text(e.label).tag(e) }
+                        }
+                    }
+                }
+                Section {
+                    Text(AppConstants.legalDisclaimer)
+                        .font(GpFont.regular(12))
+                        .foregroundColor(p.textSecondary)
                 }
             }
-            .navigationTitle("Add Playlist")
+            .navigationTitle("Add IPTV Source")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add") {
-                        onAdd(IptvPlaylist(
-                            name: name.trimmingCharacters(in: .whitespaces).isEmpty ? "Playlist" : name.trimmingCharacters(in: .whitespaces),
-                            type: type,
-                            url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+                        let cleanName = name.trimmingCharacters(in: .whitespaces)
+                        let src = IptvSource(
+                            name: cleanName.isEmpty ? (mode == 0 ? "M3U Playlist" : "Xtream Server") : cleanName,
+                            type: mode == 0 ? .m3uUrl : .xtream,
+                            urlOrPath: url.trimmingCharacters(in: .whitespaces),
                             username: username.trimmingCharacters(in: .whitespaces),
-                            password: password
-                        ))
+                            password: password.trimmingCharacters(in: .whitespaces),
+                            preferredLiveExt: preferredExt
+                        )
+                        onAdd(src)
                         dismiss()
                     }
                     .disabled(url.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -353,101 +393,344 @@ private struct AddPlaylistSheet: View {
     }
 }
 
+struct SeriesEpisodesSheet: View {
+    @Environment(\.gpPalette) private var p
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var store: AppStore
+
+    let source: IptvSource
+    let series: PlaylistItem
+
+    @State private var episodes: [SeriesEpisode] = []
+    @State private var isLoading = true
+    @State private var errorMsg: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isLoading {
+                    ProgressView("Loading episodes…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let err = errorMsg {
+                    EmptyStateView(icon: "exclamationmark.triangle", title: "Could Not Load", subtitle: err)
+                } else if episodes.isEmpty {
+                    EmptyStateView(icon: "tv", title: "No Episodes Found", subtitle: "This series returned no episode entries.")
+                } else {
+                    List(episodes) { ep in
+                        Button {
+                            let item = MediaItemModel(
+                                id: "ep_\(ep.id)",
+                                title: "\(series.title) · S\(ep.season)E\(ep.episodeNum)",
+                                uriString: ep.streamUrl,
+                                isVideo: true,
+                                isRemote: true,
+                                folderName: series.title,
+                                codecLabel: ep.containerExt.uppercased(),
+                                sourceType: .iptv
+                            )
+                            dismiss()
+                            store.openVideo(item, queue: [item])
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("S\(ep.season)E\(ep.episodeNum) · \(ep.title)")
+                                    .font(GpFont.semibold(14))
+                                    .foregroundColor(p.textPrimary)
+                                if !ep.durationLabel.isEmpty {
+                                    Text(ep.durationLabel).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(series.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task {
+                guard let sid = series.seriesId else { isLoading = false; return }
+                do {
+                    episodes = try await XtreamClient.fetchSeriesEpisodes(source: source, seriesId: sid, session: store.makeNetworkSession())
+                } catch {
+                    errorMsg = error.localizedDescription
+                }
+                isLoading = false
+            }
+        }
+    }
+}
+
+// MARK: - Direct Network Streams & SMB/FTP/SFTP Launcher
 struct StreamsView: View {
     @Environment(\.gpPalette) private var p
     @EnvironmentObject private var store: AppStore
-    @ObservedObject var engine: PlayerEngine
 
-    @State private var urlText = ""
-    @State private var titleText = ""
+    @State private var streamUrl = ""
+    @State private var streamTitle = ""
     @State private var userAgent = ""
     @State private var referer = ""
-    @State private var isLive = false
+    @State private var clearKeyInput = ""
+    @State private var showHeaders = false
+    @State private var showAddLocation = false
     @State private var showSearch = false
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("Play Network Stream") {
-                    TextField("https://example.com/stream.m3u8", text: $urlText)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                    TextField("Title (optional)", text: $titleText)
-                    TextField("User-Agent (optional)", text: $userAgent).textInputAutocapitalization(.never)
-                    TextField("Referer (optional)", text: $referer).textInputAutocapitalization(.never)
-                    Toggle("Live stream", isOn: $isLive).tint(p.accent)
-                    HStack(spacing: 12) {
-                        Button("Play Now") { playInput(save: false) }
-                            .buttonStyle(.borderedProminent)
-                            .tint(p.accent)
-                            .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
-                        Button("Save & Play") { playInput(save: true) }
-                            .buttonStyle(.bordered)
-                            .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-                }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Direct URL Input Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Play Network Stream")
+                            .font(GpFont.bold(16))
+                            .foregroundColor(p.textPrimary)
+                        Text("Supports HLS, DASH, MPEG-TS, MKV, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP & pipe headers (url|User-Agent=...&Referer=...).")
+                            .font(GpFont.regular(12))
+                            .foregroundColor(p.textSecondary)
 
-                Section("Saved Streams (\(store.savedStreams.count))") {
-                    if store.savedStreams.isEmpty {
-                        Text("Saved HTTP, HLS, MP4 & live stream URLs appear here.")
-                            .font(GpFont.regular(13)).foregroundColor(p.textSecondary)
-                    } else {
-                        ForEach(store.savedStreams) { st in
-                            Button {
-                                let media = MediaItemModel(
-                                    id: st.id.uuidString, urlString: st.url, title: st.title,
-                                    subtitle: "Stream", folderName: "Streams", fileExtension: "m3u8",
-                                    durationSec: 0, sizeBytes: 0, width: 0, height: 0,
-                                    dateAdded: st.createdAt, isMusic: false, artworkURL: nil,
-                                    customHeaders: st.headers, isLive: st.isLive
-                                )
-                                engine.playQueue([media], startIndex: 0)
-                                store.presentVideoPlayer = true
-                            } label: {
-                                HStack {
-                                    Image(systemName: "link").foregroundColor(p.accent)
-                                    VStack(alignment: .leading) {
-                                        Text(st.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary)
-                                        Text(st.url).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
+                        TextField("https://… or rtsp://… or smb://…", text: $streamUrl)
+                            .font(GpFont.regular(14))
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .padding(12)
+                            .background(p.surfaceHigh)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        TextField("Title (optional)", text: $streamTitle)
+                            .font(GpFont.regular(14))
+                            .padding(12)
+                            .background(p.surfaceHigh)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        DisclosureGroup("HTTP Headers & ClearKey Metadata", isExpanded: $showHeaders) {
+                            VStack(spacing: 10) {
+                                TextField("User-Agent (optional)", text: $userAgent)
+                                    .font(GpFont.regular(13))
+                                    .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
+                                TextField("Referer (optional)", text: $referer)
+                                    .font(GpFont.regular(13))
+                                    .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
+                                TextField("ClearKey KID:KEY hex (optional)", text: $clearKeyInput)
+                                    .font(GpFont.regular(13))
+                                    .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                            .padding(.top, 8)
+                        }
+                        .font(GpFont.semibold(13))
+                        .foregroundColor(p.textSecondary)
+
+                        Button(action: playStream) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "play.fill")
+                                Text("Play with VLC / Auto Engine")
+                            }
+                            .font(GpFont.bold(14.5))
+                            .foregroundColor(p.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(p.accent)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(streamUrl.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    .padding(16)
+                    .gpCard()
+
+                    // Network Locations (SMB/FTP/SFTP/WebDAV)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Network Locations")
+                                .font(GpFont.bold(15.5))
+                                .foregroundColor(p.textPrimary)
+                            Spacer()
+                            Button { showAddLocation = true } label: {
+                                Label("Add", systemImage: "plus")
+                                    .font(GpFont.semibold(13))
+                                    .foregroundColor(p.accent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if store.networkLocations.isEmpty {
+                            Text("Save SMB, FTP, SFTP, or WebDAV stream addresses for quick playback.")
+                                .font(GpFont.regular(12.5))
+                                .foregroundColor(p.textSecondary)
+                                .padding(14)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .gpCard()
+                        } else {
+                            ForEach(store.networkLocations) { loc in
+                                Button {
+                                    let item = MediaItemModel(
+                                        id: "net_\(loc.id)",
+                                        title: loc.name,
+                                        uriString: loc.builtURLString,
+                                        isVideo: true,
+                                        isRemote: true,
+                                        folderName: loc.proto.label,
+                                        codecLabel: loc.proto.label,
+                                        sourceType: .stream
+                                    )
+                                    store.openVideo(item, queue: [item])
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: loc.proto.icon)
+                                            .font(.system(size: 18, weight: .semibold))
+                                            .foregroundColor(p.accent)
+                                            .frame(width: 38, height: 38)
+                                            .background(p.accent.opacity(0.14))
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(loc.name).font(GpFont.semibold(14)).foregroundColor(p.textPrimary)
+                                            Text("\(loc.proto.label) · \(loc.host)").font(GpFont.regular(12)).foregroundColor(p.textSecondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "play.fill").font(.system(size: 13)).foregroundColor(p.accent)
                                     }
-                                    Spacer()
-                                    if st.isLive { BadgePill(text: "LIVE", color: p.liveRed) }
+                                    .padding(12)
+                                    .gpCard()
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button(role: .destructive) { store.removeNetworkLocation(loc) } label: {
+                                        Label("Remove", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
-                        .onDelete { offsets in store.savedStreams.remove(atOffsets: offsets) }
                     }
+
+                    // Recent Streams
+                    if !store.recentStreams.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Recent Streams")
+                                .font(GpFont.bold(15.5))
+                                .foregroundColor(p.textPrimary)
+                            ForEach(store.recentStreams) { s in
+                                Button {
+                                    store.openVideo(s.toMediaItem(), queue: [s.toMediaItem()])
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "play.circle.fill")
+                                            .font(.system(size: 24))
+                                            .foregroundColor(p.accent)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(s.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
+                                            Text(s.urlString).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(12)
+                                    .gpCard()
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 90)
                 }
+                .padding(16)
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
             .background(p.background.ignoresSafeArea())
             .navigationTitle("Streams")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showSearch = true } label: { Image(systemName: "magnifyingglass") }
+                    Button { showSearch = true } label: {
+                        Image(systemName: "magnifyingglass").foregroundColor(p.textPrimary)
+                    }
                 }
             }
-            .sheet(isPresented: $showSearch) { ScopedSearchView(initialScope: .streams, engine: engine) }
+            .sheet(isPresented: $showAddLocation) {
+                AddNetworkLocationSheet { loc in store.addNetworkLocation(loc) }
+            }
+            .sheet(isPresented: $showSearch) { ScopedSearchView(initialScope: .streams) }
         }
     }
 
-    private func playInput(save: Bool) {
-        let u = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !u.isEmpty else { return }
-        let t = titleText.trimmingCharacters(in: .whitespaces).isEmpty ? "Network Stream" : titleText.trimmingCharacters(in: .whitespaces)
-        var headers: [String: String] = [:]
-        if !userAgent.trimmingCharacters(in: .whitespaces).isEmpty { headers["User-Agent"] = userAgent.trimmingCharacters(in: .whitespaces) }
-        if !referer.trimmingCharacters(in: .whitespaces).isEmpty { headers["Referer"] = referer.trimmingCharacters(in: .whitespaces) }
-        if save {
-            store.savedStreams.insert(SavedStream(title: t, url: u, userAgent: userAgent, referer: referer, headers: headers, isLive: isLive), at: 0)
+    private func playStream() {
+        let parsed = PipeURLParser.parse(streamUrl)
+        guard !parsed.urlString.isEmpty else { return }
+        var hdrs = parsed.headers
+        if !userAgent.trimmingCharacters(in: .whitespaces).isEmpty { hdrs["User-Agent"] = userAgent.trimmingCharacters(in: .whitespaces) }
+        if !referer.trimmingCharacters(in: .whitespaces).isEmpty { hdrs["Referer"] = referer.trimmingCharacters(in: .whitespaces) }
+        var drm: DrmInfo? = nil
+        let ck = clearKeyInput.trimmingCharacters(in: .whitespaces)
+        if !ck.isEmpty {
+            let parts = ck.components(separatedBy: ":")
+            drm = DrmInfo(scheme: .clearkey, licenseUrlOrKey: ck, keyIdHex: parts.first ?? "", keyHex: parts.count > 1 ? parts[1] : "")
         }
-        let media = MediaItemModel(
-            id: u, urlString: u, title: t, subtitle: "Stream", folderName: "Streams",
-            fileExtension: "m3u8", durationSec: 0, sizeBytes: 0, width: 0, height: 0,
-            dateAdded: Date(), isMusic: false, artworkURL: nil, customHeaders: headers, isLive: isLive
+        let title = streamTitle.trimmingCharacters(in: .whitespaces).isEmpty
+            ? (URL(string: parsed.urlString)?.lastPathComponent ?? "Stream")
+            : streamTitle.trimmingCharacters(in: .whitespaces)
+        store.addRecentStream(title: title, urlString: parsed.urlString, headers: hdrs, drmInfo: drm)
+        let item = MediaItemModel(
+            id: "direct_\(abs(parsed.urlString.hashValue))",
+            title: title,
+            uriString: parsed.urlString,
+            isVideo: true,
+            isLive: parsed.urlString.lowercased().contains(".m3u8") || parsed.urlString.lowercased().hasPrefix("rtsp") || parsed.urlString.lowercased().hasPrefix("rtmp"),
+            isRemote: true,
+            folderName: "Streams",
+            codecLabel: drm?.scheme.badge ?? "",
+            httpHeaders: hdrs,
+            drmInfo: drm,
+            sourceType: .stream
         )
-        engine.playQueue([media], startIndex: 0)
-        store.presentVideoPlayer = true
+        store.openVideo(item, queue: [item])
+    }
+}
+
+struct AddNetworkLocationSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var onSave: (NetworkLocation) -> Void
+
+    @State private var name = ""
+    @State private var proto: NetworkProtocol = .smb
+    @State private var host = ""
+    @State private var port = ""
+    @State private var path = "/"
+    @State private var username = ""
+    @State private var password = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("Protocol", selection: $proto) {
+                    ForEach(NetworkProtocol.allCases) { pr in Text(pr.label).tag(pr) }
+                }
+                TextField("Display Name (e.g. Home NAS)", text: $name)
+                TextField("Host / IP (e.g. 192.168.1.20)", text: $host)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                TextField("Port (default \(proto.defaultPort))", text: $port)
+                    .keyboardType(.numberPad)
+                TextField("Path (e.g. /Movies/film.mkv)", text: $path)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                TextField("Username (optional)", text: $username)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                SecureField("Password (optional)", text: $password)
+            }
+            .navigationTitle("Add Network Location")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(NetworkLocation(
+                            name: name.isEmpty ? host : name,
+                            proto: proto,
+                            host: host.trimmingCharacters(in: .whitespaces),
+                            port: Int(port),
+                            path: path.trimmingCharacters(in: .whitespaces),
+                            username: username,
+                            password: password
+                        ))
+                        dismiss()
+                    }
+                    .disabled(host.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
     }
 }

@@ -1,295 +1,347 @@
 import SwiftUI
-import UIKit
 
 struct SettingsView: View {
     @Environment(\.gpPalette) private var p
     @EnvironmentObject private var store: AppStore
-    @State private var query = ""
-    @State private var showResetAlert = false
-    @State private var proxyStatus: String? = nil
+    @EnvironmentObject private var engine: MediaPlayerEngine
 
-    private var q: String { query.trimmingCharacters(in: .whitespaces).lowercased() }
-    private func matches(_ text: String) -> Bool { q.isEmpty || text.lowercased().contains(q) }
+    @State private var showEq = false
+
+    private let modeCols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+    private let swatchCols = Array(repeating: GridItem(.flexible(), spacing: 10), count: 7)
 
     var body: some View {
-        List {
-            if matches("appearance theme dark amoled light color swatch crimson gold emerald velvet") {
-                Section("Appearance & Themes") {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                        ForEach(ThemeMode.allCases) { mode in
-                            let sel = store.settings.themeMode == mode
-                            Button { store.settings.themeMode = mode } label: {
-                                HStack {
-                                    Text(mode.displayName).font(GpFont.semibold(13))
-                                    Spacer()
-                                    if sel { Image(systemName: "checkmark").foregroundColor(p.accent) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                // Appearance 2x2 Mode Cards
+                sectionHeader("Appearance")
+                LazyVGrid(columns: modeCols, spacing: 10) {
+                    ForEach(ThemeMode.allCases) { m in
+                        let selected = store.themeMode == m
+                        Button {
+                            store.themeMode = m
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: m.icon)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(selected ? p.onAccent : p.accent)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(m.displayName)
+                                        .font(GpFont.bold(13))
+                                        .foregroundColor(selected ? p.onAccent : p.textPrimary)
+                                    Text(m.subtitle)
+                                        .font(GpFont.regular(11))
+                                        .foregroundColor(selected ? p.onAccent.opacity(0.85) : p.textSecondary)
                                 }
-                                .padding(12)
-                                .background(mode == .amoled ? Color.black : (mode == .light ? Color(hex: 0xF3F4F6) : p.surfaceHigh))
-                                .foregroundColor(mode == .light ? .black : .white)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(sel ? p.accent : p.hairline, lineWidth: sel ? 2 : 1))
+                                Spacer(minLength: 0)
+                            }
+                            .padding(12)
+                            .background(selected ? p.accent : p.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                // 14 Studio Accent Swatches
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Studio Palette")
+                            .font(GpFont.semibold(13.5))
+                            .foregroundColor(p.textPrimary)
+                        Spacer()
+                        Text(store.accentSeed.displayName)
+                            .font(GpFont.semibold(12.5))
+                            .foregroundColor(p.accent)
+                    }
+                    LazyVGrid(columns: swatchCols, spacing: 10) {
+                        ForEach(AccentSeed.allCases) { seed in
+                            Button {
+                                store.accentSeed = seed
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(hex: seed.hex))
+                                        .frame(width: 34, height: 34)
+                                    if store.accentSeed == seed {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 13, weight: .bold))
+                                            .foregroundColor(seed == .mono || seed == .gold || seed == .mint ? .black : .white)
+                                    }
+                                }
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                }
+                .padding(14)
+                .gpCard()
 
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 10) {
-                        ForEach(AccentSeed.allCases) { seed in
-                            let sel = store.settings.accentSeed == seed
-                            VStack(spacing: 3) {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color(hex: seed.hex))
-                                    .frame(height: 36)
-                                    .overlay {
-                                        if sel {
-                                            Image(systemName: "checkmark")
-                                                .font(.caption.bold())
-                                                .foregroundColor((seed == .mono || seed == .gold || seed == .mint) ? .black : .white)
-                                        }
-                                    }
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(sel ? p.textPrimary : .clear, lineWidth: 2))
-                                Text(seed.displayName).font(GpFont.regular(9.5)).foregroundColor(p.textPrimary).lineLimit(1)
-                            }
-                            .onTapGesture { store.settings.accentSeed = seed }
+                // Engine & Decoder
+                sectionHeader("Playback Engine (VLCKit + AVPlayer)")
+                VStack(spacing: 12) {
+                    Picker("Default Engine", selection: $store.engineMode) {
+                        ForEach(PlaybackEngineMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
                         }
                     }
-                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 10, trailing: 12))
+                    .pickerStyle(.segmented)
+                    Text(store.engineMode.detail)
+                        .font(GpFont.regular(12))
+                        .foregroundColor(p.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Stepper("Grid Columns: \(store.settings.gridColumns)", value: $store.settings.gridColumns, in: 2...4)
-                }
-            }
-
-            if matches("pip picture in picture minimize home stream background") {
-                Section("Picture-in-Picture (PiP)") {
-                    Toggle("Auto-PiP when minimizing", isOn: $store.settings.autoPipOnHome).tint(p.accent)
-                    Toggle("Auto-PiP for live & network streams", isOn: $store.settings.autoPipForStreams).tint(p.accent)
-                    Picker("PiP Aspect Ratio", selection: $store.settings.pipAspectRatio) {
-                        ForEach(PipAspectRatio.allCases) { ar in Text(ar.label).tag(ar) }
+                    Divider().overlay(p.hairline)
+                    Toggle("Hardware Decoding (VideoToolbox)", isOn: $store.hwDecoding)
+                        .font(GpFont.medium(14))
+                    Picker("Deinterlace", selection: $store.deinterlaceMode) {
+                        ForEach(DeinterlaceMode.allCases) { d in Text(d.label).tag(d) }
                     }
-                    Toggle("Show subtitles in PiP", isOn: $store.settings.pipShowSubtitles).tint(p.accent)
-                    Toggle("Background audio fallback", isOn: $store.settings.autoBackgroundPlay).tint(p.accent)
+                    .font(GpFont.medium(14))
+                    Stepper("Network Cache: \(store.networkCachingMs) ms", value: $store.networkCachingMs, in: 500...8000, step: 250)
+                        .font(GpFont.medium(14))
+                    Picker("Xtream Live Format", selection: $store.xtreamLiveExt) {
+                        ForEach(XtreamLiveExt.allCases) { e in Text(e.label).tag(e) }
+                    }
+                    .font(GpFont.medium(14))
                 }
-            }
+                .padding(14)
+                .gpCard()
 
-            if matches("proxy socks socks5 http vpn network stream playlist") {
-                Section("Proxy (HTTP / SOCKS5)") {
-                    Picker("Proxy Type", selection: $store.settings.proxyType) {
-                        ForEach(ProxyType.allCases) { pt in Text(pt.label).tag(pt) }
-                    }.pickerStyle(.segmented)
-                    if store.settings.proxyType != .off {
-                        TextField("Proxy Host / IP", text: $store.settings.proxyHost).textInputAutocapitalization(.never)
+                // Auto-Scan Device Media
+                sectionHeader("Auto-Detect Device Media")
+                VStack(spacing: 12) {
+                    Toggle("Scan Photo Library Videos", isOn: $store.autoScanPhotos)
+                        .font(GpFont.medium(14))
+                        .onChange(of: store.autoScanPhotos) { on in
+                            if on { store.requestPhotosAndScan() } else { Task { await store.scanAllMediaSources() } }
+                        }
+                    Toggle("Scan Device Music Library", isOn: $store.autoScanMusicLibrary)
+                        .font(GpFont.medium(14))
+                        .onChange(of: store.autoScanMusicLibrary) { on in
+                            if on { store.requestMusicLibraryAndScan() } else { Task { await store.scanAllMediaSources() } }
+                        }
+                    NavigationLink { LinkedFoldersView() } label: {
                         HStack {
-                            Text("Port")
+                            Text("Manage Linked Folders (\(store.linkedFolders.count))")
+                                .font(GpFont.medium(14))
+                                .foregroundColor(p.textPrimary)
                             Spacer()
-                            TextField("8080", value: $store.settings.proxyPort, format: .number).keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                            Image(systemName: "chevron.right").foregroundColor(p.textTertiary)
                         }
-                        TextField("Username (optional)", text: $store.settings.proxyUsername).textInputAutocapitalization(.never)
-                        SecureField("Password (optional)", text: $store.settings.proxyPassword)
-                        Toggle("Bypass LAN / localhost", isOn: $store.settings.proxyBypassLan).tint(p.accent)
-                        Button("Test Proxy Connection") { testProxy() }
-                        if let st = proxyStatus { Text(st).font(GpFont.medium(12)).foregroundColor(p.textSecondary) }
                     }
                 }
-            }
+                .padding(14)
+                .gpCard()
 
-            if matches("player orientation rotate quality loop resume zoom speed mirror hud") {
-                Section("Player, Quality & Controls") {
-                    Toggle("Auto-rotate by video aspect", isOn: $store.settings.autoRotateByAspect).tint(p.accent)
-                    Toggle("Highest quality by default", isOn: $store.settings.defaultHighestQuality).tint(p.accent)
-                    Picker("Resume Mode", selection: $store.settings.resumeMode) {
-                        ForEach(ResumeMode.allCases) { rm in Text(rm.label).tag(rm) }
+                // Player & PiP & Gestures
+                sectionHeader("Player, PiP & Gestures")
+                VStack(spacing: 12) {
+                    Toggle("Auto Picture-in-Picture (AVPlayer)", isOn: $store.autoPipEnabled)
+                        .font(GpFont.medium(14))
+                    Text("Native iOS PiP activates automatically on AVPlayer playback (Photos, Music, MP4/MOV, FairPlay HLS). VLC/FFmpeg playback continues seamlessly as background audio.")
+                        .font(GpFont.regular(11.5))
+                        .foregroundColor(p.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider().overlay(p.hairline)
+                    Toggle("Pin Subtitles Outside Zoom/Pan", isOn: $store.pinSubtitlesOutsideZoom).font(GpFont.medium(14))
+                    Toggle("Background Audio Playback", isOn: $store.backgroundAudioEnabled).font(GpFont.medium(14))
+                    Toggle("Swipe Left for Brightness", isOn: $store.gestureBrightnessEnabled).font(GpFont.medium(14))
+                    Toggle("Swipe Right for Volume / Boost", isOn: $store.gestureVolumeEnabled).font(GpFont.medium(14))
+                    Toggle("Horizontal Swipe to Seek", isOn: $store.gestureSeekEnabled).font(GpFont.medium(14))
+                    Toggle("Hold to 2× Speed", isOn: $store.longPress2xEnabled).font(GpFont.medium(14))
+                    Stepper("Seek Step: \(store.seekStepSeconds)s", value: $store.seekStepSeconds, in: 5...60, step: 5).font(GpFont.medium(14))
+                    Picker("Resume Playback", selection: $store.resumeMode) {
+                        ForEach(ResumeMode.allCases) { r in Text(r.label).tag(r) }
                     }
-                    Picker("Default Aspect Ratio", selection: $store.settings.defaultZoomMode) {
-                        ForEach(ZoomMode.allCases) { zm in Text(zm.label).tag(zm) }
+                    Picker("Default Loop", selection: $store.defaultLoopMode) {
+                        ForEach(LoopMode.allCases) { l in Text(l.label).tag(l) }
                     }
-                    Picker("Default Loop Mode", selection: $store.settings.defaultLoopMode) {
-                        ForEach(LoopMode.allCases) { lm in Text(lm.label).tag(lm) }
-                    }
-                    Toggle("Show Prev / Next buttons", isOn: $store.settings.showPrevNextButtons).tint(p.accent)
-                    Toggle("Show FF / RW buttons", isOn: $store.settings.showFfRwButtons).tint(p.accent)
-                    Toggle("Show interface on startup", isOn: $store.settings.showInterfaceOnStartup).tint(p.accent)
-                    Toggle("Show remaining time", isOn: $store.settings.showRemainingTime).tint(p.accent)
-                    Toggle("Show clock in HUD", isOn: $store.settings.showClockAndBatteryInHud).tint(p.accent)
-                    Toggle("Keep screen on", isOn: $store.settings.keepScreenOn).tint(p.accent)
-                    Toggle("Mirror video horizontally", isOn: $store.settings.mirrorVideoHorizontal).tint(p.accent)
-                    Toggle("Stats overlay", isOn: $store.settings.developerStatsOverlay).tint(p.accent)
-                    Stepper("HUD auto-hide: \(store.settings.hudAutoHideSec) s", value: $store.settings.hudAutoHideSec, in: 2...10)
-                    Stepper("Double-tap seek: \(store.settings.seekIncrementSec) s", value: $store.settings.seekIncrementSec, in: 5...60, step: 5)
                 }
-            }
+                .padding(14)
+                .gpCard()
 
-            if matches("gestures swipe brightness volume seek pinch zoom long press swap") {
-                Section("Gestures & Touch") {
-                    Toggle("Horizontal swipe-to-seek", isOn: $store.settings.gestureSeekSwipe).tint(p.accent)
-                    Toggle("Vertical brightness swipe", isOn: $store.settings.gestureBrightnessSwipe).tint(p.accent)
-                    Toggle("Vertical volume swipe", isOn: $store.settings.gestureVolumeSwipe).tint(p.accent)
-                    Toggle("Swap left & right gestures", isOn: $store.settings.swapLeftRightGestures).tint(p.accent)
-                    Toggle("Pinch to zoom", isOn: $store.settings.gesturePinchZoom).tint(p.accent)
-                    Toggle("Long-press speed boost", isOn: $store.settings.gestureLongPressSpeedEnabled).tint(p.accent)
+                // Subtitles & Audio
+                sectionHeader("Audio & Subtitles")
+                VStack(spacing: 12) {
+                    Button { showEq = true } label: {
+                        HStack {
+                            Label("Open 10-Band VLC Equalizer", systemImage: "slider.vertical.3")
+                                .font(GpFont.semibold(14))
+                                .foregroundColor(p.textPrimary)
+                            Spacer()
+                            Text(store.eqPresetName).font(GpFont.medium(12.5)).foregroundColor(p.accent)
+                        }
+                    }
+                    Divider().overlay(p.hairline)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Subtitle Size: \(Int(store.subtitleFontSize)) pt").font(GpFont.medium(13.5))
+                        Slider(value: $store.subtitleFontSize, in: 12...30, step: 1).tint(p.accent)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Subtitle Background Opacity: \(Int(store.subtitleBgOpacity * 100))%").font(GpFont.medium(13.5))
+                        Slider(value: $store.subtitleBgOpacity, in: 0...0.95, step: 0.05).tint(p.accent)
+                    }
                 }
-            }
+                .padding(14)
+                .gpCard()
 
-            if matches("audio language subtitles font border bold opacity") {
-                Section("Audio & Subtitles") {
-                    TextField("Preferred Audio Language (e.g. en, hi)", text: $store.settings.preferredAudioLanguage).textInputAutocapitalization(.never)
-                    TextField("Preferred Subtitle Language (e.g. en, hi)", text: $store.settings.preferredSubtitleLanguage).textInputAutocapitalization(.never)
-                    Toggle("Bold subtitles", isOn: $store.settings.subtitleBold).tint(p.accent)
-                    Toggle("Subtitle outline border", isOn: $store.settings.subtitleBorderEnabled).tint(p.accent)
+                // Proxy
+                sectionHeader("Network Proxy")
+                VStack(spacing: 10) {
+                    Picker("Proxy Type", selection: $store.proxyType) {
+                        ForEach(ProxyType.allCases) { pr in Text(pr.label).tag(pr) }
+                    }
+                    .pickerStyle(.segmented)
+                    if store.proxyType != .off {
+                        TextField("Host / IP", text: $store.proxyHost)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
+                        TextField("Port (e.g. 8080)", text: $store.proxyPort)
+                            .keyboardType(.numberPad)
+                            .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
+                        TextField("Username (optional)", text: $store.proxyUsername)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
+                        SecureField("Password (optional)", text: $store.proxyPassword)
+                            .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+                .padding(14)
+                .gpCard()
+
+                // Privacy & Vault
+                sectionHeader("Privacy")
+                VStack(spacing: 12) {
+                    Toggle("Face ID for Private Vault", isOn: $store.vaultFaceIdEnabled).font(GpFont.medium(14))
+                    Button {
+                        for scope in SearchScope.allCases { store.clearSearchHistory(scope: scope) }
+                        store.showToast("Search history cleared")
+                    } label: {
+                        HStack {
+                            Text("Clear All Search History").font(GpFont.medium(14)).foregroundColor(p.liveRed)
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(14)
+                .gpCard()
+
+                NavigationLink { AboutView() } label: {
                     HStack {
-                        Text("Size: \(Int(store.settings.subtitleSizeSp)) pt")
-                        Slider(value: Binding(get: { Double(store.settings.subtitleSizeSp) }, set: { store.settings.subtitleSizeSp = Float($0) }), in: 12...40).tint(p.accent)
+                        Text("About Global Player").font(GpFont.semibold(14.5)).foregroundColor(p.textPrimary)
+                        Spacer()
+                        Text("v\(AppConstants.appVersion)").font(GpFont.medium(13)).foregroundColor(p.textSecondary)
+                        Image(systemName: "chevron.right").foregroundColor(p.textTertiary)
                     }
-                    HStack {
-                        Text("Background: \(Int(store.settings.subtitleBgOpacity * 100))%")
-                        Slider(value: Binding(get: { Double(store.settings.subtitleBgOpacity) }, set: { store.settings.subtitleBgOpacity = Float($0) }), in: 0...0.9).tint(p.accent)
-                    }
+                    .padding(14)
+                    .gpCard()
                 }
-            }
+                .buttonStyle(.plain)
 
-            if matches("library list fab floating extension size path") {
-                Section("Media Library & List") {
-                    Toggle("Floating play-last button", isOn: $store.settings.showFloatingLastPlayedFab).tint(p.accent)
-                    Toggle("Show file extension", isOn: $store.settings.showFieldExtension).tint(p.accent)
-                    Toggle("Show file size", isOn: $store.settings.showFieldSize).tint(p.accent)
-                    Toggle("Show folder path", isOn: $store.settings.showFieldPath).tint(p.accent)
-                    Toggle("Clipboard link detection", isOn: $store.settings.clipboardLinkDetection).tint(p.accent)
-                }
+                Spacer(minLength: 90)
             }
-
-            if matches("privacy incognito history vault reset about") {
-                Section("Privacy & Maintenance") {
-                    Toggle("Incognito mode", isOn: $store.settings.incognitoMode).tint(p.accent)
-                    Toggle("Pause watch history", isOn: $store.settings.pauseWatchHistory).tint(p.accent)
-                    Toggle("Face ID / Touch ID for Vault", isOn: $store.settings.vaultUseBiometrics).tint(p.accent)
-                    Button("Clear Search History", role: .destructive) { store.searchHistory.removeAll() }
-                    Button("Reset All Settings", role: .destructive) { showResetAlert = true }
-                }
-                Section {
-                    NavigationLink(destination: AboutView()) {
-                        Label("About Global Player v1.0.0", systemImage: "info.circle")
-                    }
-                }
-            }
+            .padding(16)
         }
-        .searchable(text: $query, prompt: "Search settings, PiP, proxy, themes…")
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
         .background(p.background.ignoresSafeArea())
         .navigationTitle("Settings")
-        .alert("Reset All Settings?", isPresented: $showResetAlert) {
-            Button("Reset", role: .destructive) { store.resetSettings() }
-            Button("Cancel", role: .cancel) {}
-        }
+        .sheet(isPresented: $showEq) { EqualizerSheet() }
     }
 
-    private func testProxy() {
-        proxyStatus = "Testing proxy…"
-        Task {
-            do {
-                let session = store.makeURLSession()
-                guard let url = URL(string: "https://api.ipify.org?format=text") else { return }
-                let start = Date()
-                let (data, _) = try await session.data(from: url)
-                let ms = Int(Date().timeIntervalSince(start) * 1000)
-                let ip = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
-                await MainActor.run { proxyStatus = "Connected · IP \(ip) · \(ms) ms" }
-            } catch {
-                await MainActor.run { proxyStatus = "Failed: \(error.localizedDescription)" }
-            }
-        }
+    private func sectionHeader(_ text: String) -> some View {
+        Text(text.uppercased())
+            .font(GpFont.bold(11.5))
+            .foregroundColor(p.textTertiary)
+            .padding(.leading, 4)
+            .padding(.top, 4)
     }
 }
 
 struct AboutView: View {
     @Environment(\.gpPalette) private var p
-    private let telegramHandle = "Gautamkumar718"
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
-                VStack(spacing: 12) {
-                    GlobalPlayerLogoView(size: 82)
+            VStack(spacing: 18) {
+                GlobalPlayerLogoView(size: 88)
+                    .shadow(color: p.accent.opacity(0.32), radius: 18, y: 8)
+                    .padding(.top, 12)
+
+                VStack(spacing: 5) {
                     Text("Global Player")
-                        .font(GpFont.extraBold(26)).foregroundColor(p.textPrimary)
-                    Text("v1.0.0 · iOS & iPadOS Edition")
-                        .font(GpFont.medium(13)).foregroundColor(p.textSecondary)
+                        .font(GpFont.extraBold(24))
+                        .foregroundColor(p.textPrimary)
+                    Text("iOS & iPadOS · Version \(AppConstants.appVersion)")
+                        .font(GpFont.medium(13))
+                        .foregroundColor(p.textSecondary)
+                    Text(AppConstants.developerCredit)
+                        .font(GpFont.bold(15))
+                        .foregroundColor(p.accent)
+                        .padding(.top, 4)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-                .background(p.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(p.hairline, lineWidth: 1))
 
-                // Developer credit & Contact
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Creator").font(GpFont.bold(12.5)).foregroundColor(p.accent)
-                    Text("Developed by Gautam Jangid .")
-                        .font(GpFont.bold(18)).foregroundColor(p.textPrimary)
-                    Button { openTelegram() } label: {
-                        Label("Contact Developer (@\(telegramHandle))", systemImage: "paperplane.fill")
-                            .font(GpFont.semibold(14))
-                            .foregroundColor(p.onAccent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(p.accent)
-                            .clipShape(Capsule())
+                // Support / Donate & Contact Developer
+                VStack(spacing: 12) {
+                    Text("Support Open-Source Development")
+                        .font(GpFont.bold(15.5))
+                        .foregroundColor(p.textPrimary)
+                    Text("Help keep Global Player free, fast, and open source! Donations and feedback directly support future updates and projects.")
+                        .font(GpFont.regular(13))
+                        .foregroundColor(p.textSecondary)
+                        .multilineTextAlignment(.center)
+                    Button(action: openTelegram) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "paperplane.fill")
+                            Text("Contact Developer · \(AppConstants.telegramHandle)")
+                        }
+                        .font(GpFont.bold(14))
+                        .foregroundColor(p.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(p.accent)
+                        .clipShape(Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .background(p.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(p.hairline, lineWidth: 1))
+                .padding(18)
+                .gpCard()
 
-                // Open-source donation & support card
+                // Honest Engine & DRM Notes
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Support Open-Source Development").font(GpFont.bold(16)).foregroundColor(p.textPrimary)
-                    Text("Help keep Global Player open source and support future projects by donating to the developer via Telegram.")
-                        .font(GpFont.regular(13.5)).foregroundColor(p.textSecondary)
-                    Button { openTelegram() } label: {
-                        Label("Donate via Telegram (@\(telegramHandle))", systemImage: "heart.fill")
-                            .font(GpFont.semibold(14))
-                            .foregroundColor(p.accent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(p.accent.opacity(0.14))
-                            .clipShape(Capsule())
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .background(p.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(p.hairline, lineWidth: 1))
-
-                // Compatibility & Legal notes
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Format Support & Legal").font(GpFont.bold(14)).foregroundColor(p.textPrimary)
-                    Text("Native AVFoundation playback supports MP4, MOV, M4V, HLS (.m3u8), FairPlay DRM, AAC, ALAC, FLAC, MP3, WAV, and external SRT/WebVTT subtitles. Proprietary containers such as legacy WMV/AVI/MKV may require remuxing to MP4/MOV on iOS.")
+                    Text("Engine & Platform Compatibility")
+                        .font(GpFont.bold(14.5))
+                        .foregroundColor(p.textPrimary)
+                    Text("• Built-in VLCKit 3.6 (libVLC + FFmpeg) handles MKV, AVI, MPEG-TS, FLV, WMV, WebM, FLAC, Opus, DTS, AC3, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP & IPTV natively inside the app.")
                         .font(GpFont.regular(12.5)).foregroundColor(p.textSecondary)
-                    Divider().background(p.hairline)
-                    Text("Global Player is a media player only and does not provide any content.")
-                        .font(GpFont.medium(12.5)).foregroundColor(p.textPrimary)
+                    Text("• Apple AVPlayer handles Photo Library, Music Library, MP4/MOV/M4V, and FairPlay HLS with hardware Picture-in-Picture.")
+                        .font(GpFont.regular(12.5)).foregroundColor(p.textSecondary)
+                    Text("• DRM Note: Apple does not provide Widevine L1 or PlayReady hardware CDMs/TEEs on iOS/iPadOS. ClearKey metadata is parsed and displayed honestly; encrypted CENC DASH segments are not supported by libVLC 3.6 on iOS.")
+                        .font(GpFont.regular(12.5)).foregroundColor(p.textSecondary)
                 }
+                .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .background(p.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(p.hairline, lineWidth: 1))
+                .gpCard()
+
+                Text(AppConstants.legalDisclaimer)
+                    .font(GpFont.medium(12))
+                    .foregroundColor(p.textTertiary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 30)
             }
-            .padding()
+            .padding(16)
         }
         .background(p.background.ignoresSafeArea())
         .navigationTitle("About")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func openTelegram() {
-        if let tg = URL(string: "tg://resolve?domain=\(telegramHandle)"), UIApplication.shared.canOpenURL(tg) {
-            UIApplication.shared.open(tg)
-        } else if let web = URL(string: "https://t.me/\(telegramHandle)") {
-            UIApplication.shared.open(web)
+        if let tg = URL(string: AppConstants.telegramDeepLink), UIApplication.shared.canOpenURL(tg) {
+            openURL(tg)
+        } else if let web = URL(string: AppConstants.telegramWebLink) {
+            openURL(web)
         }
     }
 }

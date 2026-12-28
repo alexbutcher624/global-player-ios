@@ -1,370 +1,481 @@
 import SwiftUI
-import PhotosUI
+import Photos
 import UniformTypeIdentifiers
 
 struct VideosView: View {
     @Environment(\.gpPalette) private var p
     @EnvironmentObject private var store: AppStore
-    @ObservedObject var engine: PlayerEngine
 
-    @State private var selectedChip = "All"
     @State private var selectedFolder: String? = nil
+    @State private var showImportPicker = false
+    @State private var showFolderPicker = false
     @State private var showSortSheet = false
-    @State private var showFileImporter = false
     @State private var showSearch = false
-    @State private var pickedPhoto: PhotosPickerItem? = nil
     @State private var shareURL: URL? = nil
 
-    private let chips = ["All", "Recently added", "Recently played", "Favorites", "4K/HDR"]
-
-    private var continueWatching: [MediaItemModel] {
-        store.localVideos.filter { item in
-            guard let pr = store.progressMap[item.id] else { return false }
-            return pr.positionSec > 5 && (pr.durationSec <= 0 || pr.positionSec < pr.durationSec * 0.92)
-        }.sorted {
-            (store.progressMap[$0.id]?.lastPlayedAt ?? .distantPast) > (store.progressMap[$1.id]?.lastPlayedAt ?? .distantPast)
+    private var groupedFolders: [(String, [MediaItemModel])] {
+        var map: [String: [MediaItemModel]] = [:]
+        for v in store.sortedVideos {
+            map[v.folderName, default: []].append(v)
         }
+        return map.sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
     }
 
-    private var filteredVideos: [MediaItemModel] {
-        var list = store.localVideos
+    private var visibleVideos: [MediaItemModel] {
         if let folder = selectedFolder {
-            list = list.filter { $0.folderName == folder }
+            return store.sortedVideos.filter { $0.folderName == folder }
         }
-        switch selectedChip {
-        case "Recently added":
-            list.sort { $0.dateAdded > $1.dateAdded }
-        case "Recently played":
-            list = list.filter { (store.progressMap[$0.id]?.positionSec ?? 0) > 0 }
-                .sorted { (store.progressMap[$0.id]?.lastPlayedAt ?? .distantPast) > (store.progressMap[$1.id]?.lastPlayedAt ?? .distantPast) }
-        case "Favorites":
-            list = list.filter { store.progressMap[$0.id]?.isFavorite == true }
-        case "4K/HDR":
-            list = list.filter { $0.width >= 3840 || $0.height >= 2160 }
-        default:
-            break
-        }
-        switch store.settings.videoSortField {
-        case .title: list.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        case .dateAdded: list.sort { $0.dateAdded < $1.dateAdded }
-        case .duration: list.sort { $0.durationSec < $1.durationSec }
-        case .size: list.sort { $0.sizeBytes < $1.sizeBytes }
-        }
-        if !store.settings.videoSortAscending { list.reverse() }
-        return list
-    }
-
-    private var folders: [(name: String, count: Int, size: Int64)] {
-        let grouped = Dictionary(grouping: store.localVideos, by: { $0.folderName })
-        return grouped.map { ($0.key, $0.value.count, $0.value.reduce(0) { $0 + $1.sizeBytes }) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
-    private var lastPlayedVideo: MediaItemModel? {
-        if let id = store.settings.lastPlayedId, let hit = store.localVideos.first(where: { $0.id == id }) {
-            return hit
-        }
-        return continueWatching.first
+        return store.sortedVideos
     }
 
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottomTrailing) {
-                VStack(spacing: 0) {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                p.background.ignoresSafeArea()
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        // Permission CTA Banner (shown only if Photos access not yet granted)
+                        if store.photoAuthStatus == .notDetermined {
+                            autoDetectBanner
+                        }
+
+                        // Continue Watching Horizontal Strip
+                        if selectedFolder == nil && !store.continueWatchingVideos.isEmpty {
+                            continueWatchingSection
+                        }
+
+                        // View Mode & Quick Actions Bar
                         HStack(spacing: 8) {
-                            if selectedFolder != nil {
-                                Button { selectedFolder = nil } label: {
-                                    Text("← All Folders")
-                                        .font(GpFont.semibold(12.5))
-                                        .padding(.horizontal, 12).padding(.vertical, 6)
-                                        .background(p.accent).foregroundColor(p.onAccent)
-                                        .clipShape(Capsule())
+                            GpPillChip(
+                                title: "Folders",
+                                icon: "folder.fill",
+                                selected: store.videoViewMode == .folders && selectedFolder == nil
+                            ) {
+                                selectedFolder = nil
+                                store.videoViewMode = .folders
+                            }
+                            GpPillChip(
+                                title: "All Videos",
+                                icon: "film.fill",
+                                selected: store.videoViewMode == .files && selectedFolder == nil
+                            ) {
+                                selectedFolder = nil
+                                store.videoViewMode = .files
+                            }
+                            Spacer()
+                            GpIconCircleButton(
+                                icon: store.videoLayoutMode == .list ? "square.grid.2x2" : "list.bullet",
+                                size: 34
+                            ) {
+                                withAnimation(.spring(response: 0.25)) {
+                                    store.videoLayoutMode = store.videoLayoutMode == .list ? .grid : .list
                                 }
                             }
-                            ForEach(chips, id: \.self) { chip in
-                                Button { selectedChip = chip } label: {
-                                    Text(chip)
-                                        .font(GpFont.semibold(12.5))
-                                        .padding(.horizontal, 12).padding(.vertical, 6)
-                                        .background(selectedChip == chip ? p.accent : p.surfaceHigh)
-                                        .foregroundColor(selectedChip == chip ? p.onAccent : p.textPrimary)
-                                        .clipShape(Capsule())
-                                }
+                            GpIconCircleButton(icon: "arrow.up.arrow.down", size: 34) {
+                                showSortSheet = true
                             }
                         }
-                        .padding(.horizontal)
-                        .padding(.vertical, 8)
-                    }
+                        .padding(.horizontal, 16)
 
-                    if store.localVideos.isEmpty {
-                        EmptyStateView(
-                            icon: "play.rectangle.on.rectangle",
-                            title: "No local videos yet",
-                            subtitle: "Import videos from Files or Photos, or drop files into Global Player in the iOS Files app.",
-                            actionTitle: "Import Videos",
-                            action: { showFileImporter = true }
-                        )
-                    } else {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 12) {
-                                if !continueWatching.isEmpty && selectedFolder == nil && selectedChip == "All" {
-                                    Text("Continue Watching")
-                                        .font(GpFont.bold(16))
-                                        .foregroundColor(p.textPrimary)
-                                        .padding(.horizontal)
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 12) {
-                                            ForEach(continueWatching.prefix(10)) { item in
-                                                continueCard(item)
-                                            }
-                                        }
-                                        .padding(.horizontal)
-                                    }
-                                }
-
-                                if store.settings.videoViewMode == .folders && selectedFolder == nil && selectedChip == "All" {
-                                    ForEach(folders, id: \.name) { folder in
-                                        folderRow(name: folder.name, count: folder.count, size: folder.size)
-                                    }
-                                } else if store.settings.videoLayoutMode == .grid {
-                                    let cols = Array(repeating: GridItem(.flexible(), spacing: 12), count: max(2, min(4, store.settings.gridColumns)))
-                                    LazyVGrid(columns: cols, spacing: 12) {
-                                        ForEach(Array(filteredVideos.enumerated()), id: \.element.id) { idx, item in
-                                            videoGridCard(item: item, idx: idx)
-                                        }
-                                    }
-                                    .padding(.horizontal)
-                                } else {
-                                    ForEach(Array(filteredVideos.enumerated()), id: \.element.id) { idx, item in
-                                        videoListRow(item: item, idx: idx)
-                                    }
-                                }
+                        if store.isScanningMedia && store.videos.isEmpty {
+                            HStack(spacing: 10) {
+                                ProgressView().tint(p.accent)
+                                Text("Scanning device videos…")
+                                    .font(GpFont.medium(13.5))
+                                    .foregroundColor(p.textSecondary)
                             }
-                            .padding(.top, 4)
-                            .padding(.bottom, 140)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                        } else if store.videos.isEmpty {
+                            EmptyStateView(
+                                icon: "film.stack",
+                                title: "No Videos Yet",
+                                subtitle: "Grant Photo Library access to list your iPhone/iPad videos automatically, link a folder from Files/iCloud, or import MKV/MP4/AVI files.",
+                                actionTitle: store.photoAuthStatus == .denied ? "Link Folder" : "Scan Photos",
+                                action: {
+                                    if store.photoAuthStatus == .denied { showFolderPicker = true }
+                                    else { store.requestPhotosAndScan() }
+                                },
+                                secondaryTitle: "Import Files",
+                                secondaryAction: { showImportPicker = true }
+                            )
+                        } else if store.videoViewMode == .folders && selectedFolder == nil {
+                            foldersSection
+                        } else {
+                            if let folder = selectedFolder {
+                                HStack {
+                                    Button {
+                                        selectedFolder = nil
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "chevron.left")
+                                            Text("Folders")
+                                        }
+                                        .font(GpFont.semibold(13.5))
+                                        .foregroundColor(p.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                    Spacer()
+                                    Text("\(folder) · \(visibleVideos.count)")
+                                        .font(GpFont.medium(12.5))
+                                        .foregroundColor(p.textSecondary)
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                            if store.videoLayoutMode == .grid {
+                                videosGrid(visibleVideos)
+                            } else {
+                                videosList(visibleVideos)
+                            }
                         }
-                        .refreshable { store.rescanSandboxMedia() }
+
+                        Spacer(minLength: 96)
                     }
+                    .padding(.top, 8)
                 }
-                .background(p.background.ignoresSafeArea())
+                .refreshable {
+                    await store.scanAllMediaSources()
+                }
 
-                if store.settings.showFloatingLastPlayedFab, let last = lastPlayedVideo {
+                // Floating Play-Last FAB
+                if let last = store.lastPlayedMedia, last.isVideo {
                     Button {
-                        let idx = store.localVideos.firstIndex(where: { $0.id == last.id }) ?? 0
-                        let start = store.progressMap[last.id]?.positionSec ?? 0
-                        engine.playQueue(store.localVideos, startIndex: idx, startSec: start)
-                        store.presentVideoPlayer = true
+                        store.openVideo(last, queue: store.sortedVideos.isEmpty ? [last] : store.sortedVideos)
                     } label: {
                         Image(systemName: "play.fill")
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.system(size: 19, weight: .bold))
                             .foregroundColor(p.onAccent)
-                            .frame(width: 56, height: 56)
+                            .frame(width: 54, height: 54)
                             .background(p.accent)
                             .clipShape(Circle())
                             .shadow(color: p.accent.opacity(0.4), radius: 10, y: 4)
                     }
+                    .buttonStyle(.plain)
                     .padding(.trailing, 18)
-                    .padding(.bottom, 128)
+                    .padding(.bottom, 18)
                 }
             }
-            .navigationTitle(selectedFolder ?? "Videos")
+            .navigationTitle("Videos")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button { showSearch = true } label: { Image(systemName: "magnifyingglass") }
-                    Button { showSortSheet = true } label: { Image(systemName: "line.3.horizontal.decrease.circle") }
+                    Button { showSearch = true } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundColor(p.textPrimary)
+                    }
                     Menu {
-                        Button("Import from Files", systemImage: "folder.badge.plus") { showFileImporter = true }
-                        PhotosPicker(selection: $pickedPhoto, matching: .videos) {
-                            Label("Import from Photos", systemImage: "photo.on.rectangle")
+                        Button {
+                            showImportPicker = true
+                        } label: {
+                            Label("Import Video Files", systemImage: "plus.circle")
                         }
-                        Button("Rescan Library", systemImage: "arrow.clockwise") { store.rescanSandboxMedia() }
+                        Button {
+                            showFolderPicker = true
+                        } label: {
+                            Label("Link Folder (Auto-Scan)", systemImage: "folder.badge.plus")
+                        }
+                        Button {
+                            store.requestPhotosAndScan()
+                        } label: {
+                            Label("Refresh Photo Library", systemImage: "photo.on.rectangle")
+                        }
+                        Button {
+                            Task { await store.scanAllMediaSources() }
+                        } label: {
+                            Label("Rescan All Sources", systemImage: "arrow.clockwise")
+                        }
                     } label: {
-                        Image(systemName: "plus.circle")
+                        Image(systemName: "plus")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(p.textPrimary)
                     }
                 }
             }
-            .sheet(isPresented: $showSearch) { ScopedSearchView(initialScope: .videos, engine: engine) }
-            .sheet(isPresented: $showSortSheet) { sortOptionsSheet }
-            .sheet(isPresented: $showFileImporter) {
-                DocumentPicker(types: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi], allowsMultiple: true) { urls in
-                    for u in urls { _ = try? store.importFile(from: u, into: store.videosDir) }
+            .sheet(isPresented: $showImportPicker) {
+                DocumentPicker(types: [.movie, .video, .data], allowsMultipleSelection: true) { urls in
+                    store.importMediaFiles(urls: urls)
                 }
             }
-            .onChange(of: pickedPhoto) { newItem in
-                guard let newItem else { return }
-                Task {
-                    if let data = try? await newItem.loadTransferable(type: Data.self) {
-                        let out = store.videosDir.appendingPathComponent("Photo_\(Int(Date().timeIntervalSince1970)).mp4")
-                        try? data.write(to: out)
-                        await MainActor.run { store.rescanSandboxMedia() }
-                    }
+            .sheet(isPresented: $showFolderPicker) {
+                DocumentPicker(types: [.folder], allowsMultipleSelection: false) { urls in
+                    if let url = urls.first { store.addLinkedFolder(url: url) }
                 }
             }
-            .sheet(item: Binding(
-                get: { shareURL.map { ShareableURL(url: $0) } },
-                set: { shareURL = $0?.url }
-            )) { item in
-                ShareSheet(items: [item.url])
+            .sheet(isPresented: $showSortSheet) { sortSheet }
+            .sheet(isPresented: $showSearch) {
+                ScopedSearchView(initialScope: .videos)
+            }
+            .sheet(item: $shareURL) { url in
+                ShareSheet(items: [url])
             }
         }
     }
 
-    private func continueCard(_ item: MediaItemModel) -> some View {
-        let pr = store.progressMap[item.id]
-        let frac = (pr?.durationSec ?? 0) > 0 ? min(1, max(0, (pr?.positionSec ?? 0) / (pr?.durationSec ?? 1))) : 0
-        return VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .bottomLeading) {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(p.surfaceHigh)
-                    .frame(width: 200, height: 112)
-                    .overlay(Image(systemName: "play.fill").font(.title2).foregroundColor(p.accent))
-                Rectangle()
-                    .fill(p.accent)
-                    .frame(width: 200 * frac, height: 3.5)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            Text(item.title).font(GpFont.semibold(13)).foregroundColor(p.textPrimary).lineLimit(1).frame(width: 200, alignment: .leading)
-        }
-        .onTapGesture {
-            let idx = store.localVideos.firstIndex(where: { $0.id == item.id }) ?? 0
-            engine.playQueue(store.localVideos, startIndex: idx, startSec: pr?.positionSec ?? 0)
-            store.presentVideoPlayer = true
-        }
-    }
-
-    private func folderRow(name: String, count: Int, size: Int64) -> some View {
-        HStack(spacing: 14) {
+    private var autoDetectBanner: some View {
+        HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(p.accent.opacity(0.14))
-                    .frame(width: 52, height: 44)
-                Image(systemName: "folder.fill").font(.title3).foregroundColor(p.accent)
+                Circle().fill(p.accent.opacity(0.16)).frame(width: 42, height: 42)
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(p.accent)
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(name).font(GpFont.semibold(15)).foregroundColor(p.textPrimary)
-                Text("\(count) video\(count == 1 ? "" : "s") • \(FormatUtils.fileSize(size))")
-                    .font(GpFont.regular(12)).foregroundColor(p.textSecondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Auto-Detect Device Videos")
+                    .font(GpFont.bold(14))
+                    .foregroundColor(p.textPrimary)
+                Text("Allow Photos access to automatically show all videos stored on your iPhone/iPad.")
+                    .font(GpFont.regular(12))
+                    .foregroundColor(p.textSecondary)
             }
             Spacer()
-            Image(systemName: "chevron.right").font(.caption).foregroundColor(p.textSecondary)
+            Button {
+                store.requestPhotosAndScan()
+            } label: {
+                Text("Allow")
+                    .font(GpFont.bold(12.5))
+                    .foregroundColor(p.onAccent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(p.accent)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
         }
-        .padding(12)
-        .background(p.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(p.hairline, lineWidth: 1))
-        .padding(.horizontal)
-        .contentShape(Rectangle())
-        .onTapGesture { selectedFolder = name }
+        .padding(14)
+        .gpCard()
+        .padding(.horizontal, 16)
     }
 
-    private func videoListRow(item: MediaItemModel, idx: Int) -> some View {
-        let isFav = store.progressMap[item.id]?.isFavorite == true
-        return HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(p.surfaceHigh)
-                    .frame(width: 96, height: 60)
-                Image(systemName: "film").foregroundColor(p.accent)
-                if store.settings.showFieldExtension {
-                    VStack {
+    private var continueWatchingSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Continue Watching")
+                .font(GpFont.bold(15.5))
+                .foregroundColor(p.textPrimary)
+                .padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(store.continueWatchingVideos.prefix(10)) { v in
+                        Button {
+                            store.openVideo(v, queue: store.sortedVideos)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .bottom) {
+                                    VideoThumbnailView(item: v, width: 176, height: 100, cornerRadius: 12)
+                                    if let pos = store.watchPositions[v.id], pos.durationMs > 0 {
+                                        GeometryReader { geo in
+                                            Rectangle()
+                                                .fill(p.accent)
+                                                .frame(width: geo.size.width * CGFloat(min(1, Double(pos.positionMs) / Double(pos.durationMs))), height: 3)
+                                        }
+                                        .frame(height: 3)
+                                    }
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                Text(v.title)
+                                    .font(GpFont.semibold(12.5))
+                                    .foregroundColor(p.textPrimary)
+                                    .lineLimit(1)
+                                    .frame(width: 176, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private var foldersSection: some View {
+        VStack(spacing: 10) {
+            ForEach(groupedFolders, id: \.0) { folderName, items in
+                Button {
+                    selectedFolder = folderName
+                } label: {
+                    HStack(spacing: 14) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(p.accent.opacity(0.14))
+                                .frame(width: 54, height: 48)
+                            Image(systemName: folderName == "Photo Library" ? "photo.on.rectangle" : "folder.fill")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundColor(p.accent)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(folderName)
+                                .font(GpFont.semibold(15))
+                                .foregroundColor(p.textPrimary)
+                                .lineLimit(1)
+                            Text("\(items.count) video\(items.count == 1 ? "" : "s")")
+                                .font(GpFont.regular(12.5))
+                                .foregroundColor(p.textSecondary)
+                        }
                         Spacer()
-                        HStack {
-                            Spacer()
-                            BadgePill(text: item.fileExtension.uppercased(), color: .black.opacity(0.75))
-                                .padding(4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(p.textTertiary)
+                    }
+                    .padding(12)
+                    .gpCard()
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func videosList(_ items: [MediaItemModel]) -> some View {
+        VStack(spacing: 10) {
+            ForEach(items) { item in
+                Button {
+                    store.openVideo(item, queue: items)
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack(alignment: .bottomTrailing) {
+                            VideoThumbnailView(item: item, width: 118, height: 68, cornerRadius: 11)
+                            if item.durationMs > 0 {
+                                Text(Formatters.duration(item.durationMs))
+                                    .font(GpFont.bold(10))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.black.opacity(0.75))
+                                    .clipShape(Capsule())
+                                    .padding(5)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.title)
+                                .font(GpFont.semibold(14))
+                                .foregroundColor(p.textPrimary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            HStack(spacing: 6) {
+                                if !item.resolutionLabel.isEmpty {
+                                    BadgePill(text: item.resolutionLabel, color: p.accent)
+                                }
+                                if !item.codecLabel.isEmpty {
+                                    Text(item.codecLabel)
+                                        .font(GpFont.semibold(10.5))
+                                        .foregroundColor(p.textSecondary)
+                                }
+                                if item.sizeBytes > 0 {
+                                    Text(Formatters.fileSize(item.sizeBytes))
+                                        .font(GpFont.regular(11.5))
+                                        .foregroundColor(p.textTertiary)
+                                }
+                            }
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(10)
+                    .gpCard()
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button { store.openVideo(item, queue: items) } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    if item.sourceType == .sandbox, let u = URL(string: item.uriString) {
+                        Button { shareURL = u } label: { Label("Share", systemImage: "square.and.arrow.up") }
+                        Button(role: .destructive) { store.deleteLocalMedia(item) } label: {
+                            Label("Delete", systemImage: "trash")
                         }
                     }
                 }
             }
-            .frame(width: 96, height: 60)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(2)
-                HStack(spacing: 6) {
-                    if store.settings.showFieldSize {
-                        Text(FormatUtils.fileSize(item.sizeBytes)).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary)
-                    }
-                    if store.settings.showFieldPath {
-                        Text("• \(item.folderName)").font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
-                    }
-                }
-            }
-            Spacer()
-            if isFav { Image(systemName: "heart.fill").foregroundColor(p.accent).font(.caption) }
-            Menu {
-                Button("Play") {
-                    engine.playQueue(filteredVideos, startIndex: idx, startSec: store.progressMap[item.id]?.positionSec ?? 0)
-                    store.presentVideoPlayer = true
-                }
-                Button(isFav ? "Unfavorite" : "Favorite") { store.toggleFavorite(id: item.id) }
-                if let u = item.url { Button("Share") { shareURL = u } }
-                Button("Delete", role: .destructive) { store.deleteItem(item) }
-            } label: {
-                Image(systemName: "ellipsis").foregroundColor(p.textSecondary).padding(8)
-            }
         }
-        .padding(10)
-        .background(p.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(p.hairline, lineWidth: 1))
-        .padding(.horizontal)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            engine.playQueue(filteredVideos, startIndex: idx, startSec: store.progressMap[item.id]?.positionSec ?? 0)
-            store.presentVideoPlayer = true
-        }
+        .padding(.horizontal, 16)
     }
 
-    private func videoGridCard(item: MediaItemModel, idx: Int) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(p.surfaceHigh)
-                    .aspectRatio(16/10, contentMode: .fit)
-                Image(systemName: "play.fill").foregroundColor(p.accent)
+    private func videosGrid(_ items: [MediaItemModel]) -> some View {
+        let cols = [GridItem(.adaptive(minimum: 160), spacing: 12)]
+        return LazyVGrid(columns: cols, spacing: 14) {
+            ForEach(items) { item in
+                Button {
+                    store.openVideo(item, queue: items)
+                } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ZStack(alignment: .bottomTrailing) {
+                            VideoThumbnailView(item: item, width: 170, height: 98, cornerRadius: 12)
+                                .frame(maxWidth: .infinity)
+                            if item.durationMs > 0 {
+                                Text(Formatters.duration(item.durationMs))
+                                    .font(GpFont.bold(10))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.black.opacity(0.75))
+                                    .clipShape(Capsule())
+                                    .padding(6)
+                            }
+                        }
+                        Text(item.title)
+                            .font(GpFont.semibold(13))
+                            .foregroundColor(p.textPrimary)
+                            .lineLimit(2)
+                        HStack(spacing: 5) {
+                            Text(item.codecLabel.isEmpty ? item.sourceType.label : item.codecLabel)
+                                .font(GpFont.medium(11))
+                                .foregroundColor(p.textSecondary)
+                            if item.sizeBytes > 0 {
+                                Text("· \(Formatters.fileSize(item.sizeBytes))")
+                                    .font(GpFont.regular(11))
+                                    .foregroundColor(p.textTertiary)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .gpCard()
+                }
+                .buttonStyle(.plain)
             }
-            Text(item.title).font(GpFont.semibold(13)).foregroundColor(p.textPrimary).lineLimit(1)
-            Text(FormatUtils.fileSize(item.sizeBytes)).font(GpFont.regular(11)).foregroundColor(p.textSecondary)
         }
-        .onTapGesture {
-            engine.playQueue(filteredVideos, startIndex: idx, startSec: store.progressMap[item.id]?.positionSec ?? 0)
-            store.presentVideoPlayer = true
-        }
+        .padding(.horizontal, 16)
     }
 
-    private var sortOptionsSheet: some View {
+    private var sortSheet: some View {
         NavigationStack {
-            Form {
-                Section("View & Layout") {
-                    Picker("View Mode", selection: $store.settings.videoViewMode) {
+            List {
+                Section("View As") {
+                    Picker("View", selection: $store.videoViewMode) {
                         ForEach(VideoViewMode.allCases) { m in Text(m.label).tag(m) }
                     }.pickerStyle(.segmented)
-                    Picker("Layout", selection: $store.settings.videoLayoutMode) {
+                    Picker("Layout", selection: $store.videoLayoutMode) {
                         ForEach(LayoutMode.allCases) { m in Text(m.label).tag(m) }
                     }.pickerStyle(.segmented)
                 }
-                Section("Sort") {
-                    Picker("Sort By", selection: $store.settings.videoSortField) {
-                        ForEach(SortField.allCases) { f in Text(f.label).tag(f) }
+                Section("Sort By") {
+                    ForEach(SortField.allCases) { f in
+                        Button {
+                            if store.videoSortField == f { store.videoSortAscending.toggle() }
+                            else { store.videoSortField = f }
+                        } label: {
+                            HStack {
+                                Text(f.label).font(GpFont.medium(14.5)).foregroundColor(p.textPrimary)
+                                Spacer()
+                                if store.videoSortField == f {
+                                    Image(systemName: store.videoSortAscending ? "arrow.up" : "arrow.down")
+                                        .foregroundColor(p.accent)
+                                }
+                            }
+                        }
                     }
-                    Toggle("Ascending / Oldest First", isOn: $store.settings.videoSortAscending).tint(p.accent)
-                }
-                Section("Display Fields") {
-                    Toggle("Show file extension", isOn: $store.settings.showFieldExtension).tint(p.accent)
-                    Toggle("Show file size", isOn: $store.settings.showFieldSize).tint(p.accent)
-                    Toggle("Show folder path", isOn: $store.settings.showFieldPath).tint(p.accent)
-                    Toggle("Floating play-last button", isOn: $store.settings.showFloatingLastPlayedFab).tint(p.accent)
                 }
             }
-            .navigationTitle("View & Sort Options")
+            .navigationTitle("View & Sort")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showSortSheet = false } } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showSortSheet = false }
+                }
+            }
         }
+        .presentationDetents([.medium])
     }
 }
 
-private struct ShareableURL: Identifiable {
-    let id = UUID()
-    let url: URL
+extension URL: @retroactive Identifiable {
+    public var id: String { absoluteString }
 }

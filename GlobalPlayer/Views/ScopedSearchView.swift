@@ -4,251 +4,260 @@ struct ScopedSearchView: View {
     @Environment(\.gpPalette) private var p
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: AppStore
-    @ObservedObject var engine: PlayerEngine
+    @EnvironmentObject private var engine: MediaPlayerEngine
 
-    let initialScope: SearchScope
-    @State private var activeScope: SearchScope
+    @State private var scope: SearchScope
     @State private var query = ""
+    @FocusState private var focused: Bool
 
-    init(initialScope: SearchScope, engine: PlayerEngine) {
-        self.initialScope = initialScope
-        self._activeScope = State(initialValue: initialScope)
-        self.engine = engine
+    init(initialScope: SearchScope) {
+        _scope = State(initialValue: initialScope)
     }
 
-    private var includeVideos: Bool { activeScope == .all || activeScope == .videos }
-    private var includeMusic: Bool { activeScope == .all || activeScope == .music }
-    private var includeIptv: Bool { activeScope == .all || activeScope == .iptv }
-    private var includeStreams: Bool { activeScope == .all || activeScope == .streams }
+    private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
-    private var q: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private var videoMatches: [MediaItemModel] {
-        guard includeVideos, !q.isEmpty else { return [] }
-        return store.localVideos.filter {
-            $0.title.localizedCaseInsensitiveContains(q) ||
-                $0.folderName.localizedCaseInsensitiveContains(q) ||
-                $0.fileExtension.localizedCaseInsensitiveContains(q)
+    private var videoResults: [MediaItemModel] {
+        guard (scope == .all || scope == .videos), !trimmed.isEmpty else { return [] }
+        return store.videos.filter {
+            $0.title.lowercased().contains(trimmed) || $0.folderName.lowercased().contains(trimmed)
         }
     }
 
-    private var musicMatches: [MediaItemModel] {
-        guard includeMusic, !q.isEmpty else { return [] }
-        return store.localMusic.filter {
-            $0.title.localizedCaseInsensitiveContains(q) ||
-                $0.subtitle.localizedCaseInsensitiveContains(q) ||
-                $0.folderName.localizedCaseInsensitiveContains(q)
+    private var musicResults: [MediaItemModel] {
+        guard (scope == .all || scope == .music), !trimmed.isEmpty else { return [] }
+        return store.musicTracks.filter {
+            $0.title.lowercased().contains(trimmed) ||
+            $0.artist.lowercased().contains(trimmed) ||
+            $0.album.lowercased().contains(trimmed)
         }
     }
 
-    private var channelMatches: [IptvChannel] {
-        guard includeIptv, !q.isEmpty else { return [] }
-        return Array(store.cachedChannels.filter {
-            $0.name.localizedCaseInsensitiveContains(q) || $0.groupTitle.localizedCaseInsensitiveContains(q)
-        }.prefix(120))
+    private var iptvResults: [PlaylistItem] {
+        guard (scope == .all || scope == .iptv), !trimmed.isEmpty else { return [] }
+        return Array(store.iptvItems.filter {
+            $0.title.lowercased().contains(trimmed) || $0.group.lowercased().contains(trimmed)
+        }.prefix(80))
     }
 
-    private var streamMatches: [SavedStream] {
-        guard includeStreams, !q.isEmpty else { return [] }
-        return store.savedStreams.filter {
-            $0.title.localizedCaseInsensitiveContains(q) || $0.url.localizedCaseInsensitiveContains(q)
+    private var streamResults: [RecentStream] {
+        guard (scope == .all || scope == .streams), !trimmed.isEmpty else { return [] }
+        return store.recentStreams.filter {
+            $0.title.lowercased().contains(trimmed) || $0.urlString.lowercased().contains(trimmed)
         }
     }
 
-    private var placeholder: String {
-        switch activeScope {
-        case .videos: return "Search local videos & folders…"
-        case .music: return "Search local music…"
-        case .iptv: return "Search playlist channels, movies & series…"
-        case .streams: return "Search saved streams…"
-        case .all: return "Search videos, music, playlists & streams…"
-        }
+    private var hasResults: Bool {
+        !videoResults.isEmpty || !musicResults.isEmpty || !iptvResults.isEmpty || !streamResults.isEmpty
     }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            VStack(spacing: 12) {
                 HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").foregroundColor(p.textSecondary)
-                    TextField(placeholder, text: $query)
-                        .font(GpFont.regular(14.5))
-                        .submitLabel(.search)
-                        .onSubmit { store.recordSearchQuery(query) }
-                    if !query.isEmpty {
-                        Button { query = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundColor(p.textSecondary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(p.surfaceHigh)
-                .clipShape(Capsule())
-                .padding()
-
-                if initialScope == .all {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(SearchScope.allCases) { sc in
-                                Button { activeScope = sc } label: {
-                                    Text(sc.label)
-                                        .font(GpFont.semibold(12.5))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 6)
-                                        .background(activeScope == sc ? p.accent : p.surfaceHigh)
-                                        .foregroundColor(activeScope == sc ? p.onAccent : p.textPrimary)
-                                        .clipShape(Capsule())
-                                }
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundColor(p.textTertiary)
+                        TextField("Search \(scope.label.lowercased())…", text: $query)
+                            .font(GpFont.regular(15))
+                            .foregroundColor(p.textPrimary)
+                            .focused($focused)
+                            .submitLabel(.search)
+                            .onSubmit {
+                                store.recordSearchQuery(query, scope: scope)
                             }
+                        if !query.isEmpty {
+                            Button { query = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundColor(p.textTertiary)
+                            }.buttonStyle(.plain)
                         }
-                        .padding(.horizontal)
-                        .padding(.bottom, 8)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(p.surface)
+                    .clipShape(Capsule())
+                }
+                .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(SearchScope.allCases) { s in
+                            GpPillChip(title: s.label, selected: scope == s) { scope = s }
+                        }
+                    }
+                    .padding(.horizontal, 16)
                 }
 
-                List {
-                    if q.isEmpty && !store.searchHistory.isEmpty {
-                        Section("Recent Searches") {
-                            ForEach(store.searchHistory, id: \.self) { hist in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if trimmed.isEmpty {
+                            let history = store.searchHistory[scope] ?? []
+                            if !history.isEmpty {
                                 HStack {
-                                    Image(systemName: "clock.arrow.circlepath").foregroundColor(p.textSecondary)
-                                    Text(hist).font(GpFont.regular(14))
+                                    Text("Recent \(scope.label) Searches")
+                                        .font(GpFont.bold(13.5))
+                                        .foregroundColor(p.textSecondary)
                                     Spacer()
-                                    Button { store.deleteSearchQuery(hist) } label: {
-                                        Image(systemName: "xmark").font(.caption).foregroundColor(p.textSecondary)
-                                    }.buttonStyle(.plain)
+                                    Button("Clear") { store.clearSearchHistory(scope: scope) }
+                                        .font(GpFont.semibold(12.5))
+                                        .foregroundColor(p.accent)
                                 }
-                                .contentShape(Rectangle())
-                                .onTapGesture { query = hist }
-                            }
-                        }
-                    }
-
-                    if !videoMatches.isEmpty {
-                        Section("Local Videos (\(videoMatches.count))") {
-                            ForEach(Array(videoMatches.enumerated()), id: \.element.id) { idx, item in
-                                Button {
-                                    store.recordSearchQuery(query)
-                                    engine.playQueue(videoMatches, startIndex: idx)
-                                    dismiss()
-                                    store.presentVideoPlayer = true
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "film").foregroundColor(p.accent)
-                                        VStack(alignment: .leading) {
-                                            Text(item.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
-                                            Text("\(item.folderName) • \(item.fileExtension.uppercased()) • \(FormatUtils.fileSize(item.sizeBytes))")
-                                                .font(GpFont.regular(11.5)).foregroundColor(p.textSecondary)
+                                ForEach(history, id: \.self) { term in
+                                    Button { query = term } label: {
+                                        HStack {
+                                            Image(systemName: "clock.arrow.circlepath").foregroundColor(p.textTertiary)
+                                            Text(term).font(GpFont.medium(14)).foregroundColor(p.textPrimary)
+                                            Spacer()
                                         }
+                                        .padding(12)
+                                        .gpCard()
                                     }
+                                    .buttonStyle(.plain)
                                 }
+                            } else {
+                                EmptyStateView(
+                                    icon: "magnifyingglass",
+                                    title: "Search \(scope.label)",
+                                    subtitle: "Results are strictly scoped to \(scope.label) so nothing gets mixed up."
+                                )
                             }
-                        }
-                    }
-
-                    if !musicMatches.isEmpty {
-                        Section("Music (\(musicMatches.count))") {
-                            ForEach(Array(musicMatches.enumerated()), id: \.element.id) { idx, item in
-                                Button {
-                                    store.recordSearchQuery(query)
-                                    engine.playQueue(musicMatches, startIndex: idx)
-                                    dismiss()
-                                    store.presentNowPlaying = true
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "music.note").foregroundColor(p.accent)
-                                        VStack(alignment: .leading) {
-                                            Text(item.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
-                                            Text(item.subtitle).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
+                        } else if !hasResults {
+                            EmptyStateView(
+                                icon: "magnifyingglass",
+                                title: "No Results",
+                                subtitle: "Nothing matched \"\(query)\" in \(scope.label)."
+                            )
+                        } else {
+                            if !videoResults.isEmpty {
+                                sectionTitle("Videos (\(videoResults.count))")
+                                ForEach(videoResults.prefix(50)) { v in
+                                    Button {
+                                        store.recordSearchQuery(query, scope: scope)
+                                        dismiss()
+                                        store.openVideo(v, queue: videoResults)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            VideoThumbnailView(item: v, width: 84, height: 48, cornerRadius: 9)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(v.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
+                                                Text(v.folderName).font(GpFont.regular(12)).foregroundColor(p.textSecondary)
+                                            }
+                                            Spacer()
                                         }
+                                        .padding(9)
+                                        .gpCard()
                                     }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                        }
-                    }
 
-                    if !channelMatches.isEmpty {
-                        Section("Playlist Streams (\(channelMatches.count))") {
-                            ForEach(channelMatches) { ch in
-                                Button {
-                                    store.recordSearchQuery(query)
-                                    let media = MediaItemModel(
-                                        id: ch.id, urlString: ch.streamUrl, title: ch.name,
-                                        subtitle: ch.groupTitle, folderName: ch.groupTitle,
-                                        fileExtension: "m3u8", durationSec: 0, sizeBytes: 0,
-                                        width: 0, height: 0, dateAdded: Date(), isMusic: false,
-                                        artworkURL: ch.logoUrl, isLive: ch.kind == .live
-                                    )
-                                    engine.playQueue([media], startIndex: 0)
-                                    dismiss()
-                                    store.presentVideoPlayer = true
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "tv").foregroundColor(p.accent)
-                                        VStack(alignment: .leading) {
-                                            Text(ch.name).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
-                                            Text("\(ch.kind.rawValue.uppercased()) • \(ch.groupTitle)").font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
+                            if !musicResults.isEmpty {
+                                sectionTitle("Music (\(musicResults.count))")
+                                ForEach(musicResults.prefix(50)) { m in
+                                    Button {
+                                        store.recordSearchQuery(query, scope: scope)
+                                        let queueSnap = musicResults
+                                        let st = store
+                                        let en = engine
+                                        dismiss()
+                                        Task {
+                                            if let url = await st.resolvePlayableURL(for: m) {
+                                                en.applySettings(store: st)
+                                                en.load(item: m, queue: queueSnap, resolvedURL: url, preferredMode: st.engineMode)
+                                                st.isShowingNowPlaying = true
+                                            }
                                         }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !streamMatches.isEmpty {
-                        Section("Saved Streams (\(streamMatches.count))") {
-                            ForEach(streamMatches) { st in
-                                Button {
-                                    store.recordSearchQuery(query)
-                                    let media = MediaItemModel(
-                                        id: st.id.uuidString, urlString: st.url, title: st.title,
-                                        subtitle: "Stream", folderName: "Streams", fileExtension: "url",
-                                        durationSec: 0, sizeBytes: 0, width: 0, height: 0,
-                                        dateAdded: st.createdAt, isMusic: false, artworkURL: nil,
-                                        customHeaders: st.headers, isLive: st.isLive
-                                    )
-                                    engine.playQueue([media], startIndex: 0)
-                                    dismiss()
-                                    store.presentVideoPlayer = true
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "link").foregroundColor(p.accent)
-                                        VStack(alignment: .leading) {
-                                            Text(st.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
-                                            Text(st.url).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            MusicArtworkView(item: m, size: 44, cornerRadius: 9)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(m.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
+                                                Text(m.artist.isEmpty ? m.folderName : m.artist).font(GpFont.regular(12)).foregroundColor(p.textSecondary)
+                                            }
+                                            Spacer()
                                         }
+                                        .padding(9)
+                                        .gpCard()
                                     }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            if !iptvResults.isEmpty {
+                                sectionTitle("Playlists (\(iptvResults.count))")
+                                ForEach(iptvResults) { ch in
+                                    Button {
+                                        store.recordSearchQuery(query, scope: scope)
+                                        dismiss()
+                                        store.openVideo(ch.toMediaItem(), queue: iptvResults.map { $0.toMediaItem() })
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: ch.kind == .live ? "tv" : "film")
+                                                .foregroundColor(p.accent)
+                                                .frame(width: 36, height: 36)
+                                                .background(p.accent.opacity(0.14))
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(ch.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
+                                                Text(ch.group).font(GpFont.regular(12)).foregroundColor(p.textSecondary)
+                                            }
+                                            Spacer()
+                                            if let b = ch.drmBadge { BadgePill(text: b, color: p.warning, textColor: .black) }
+                                        }
+                                        .padding(9)
+                                        .gpCard()
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            if !streamResults.isEmpty {
+                                sectionTitle("Streams (\(streamResults.count))")
+                                ForEach(streamResults) { s in
+                                    Button {
+                                        store.recordSearchQuery(query, scope: scope)
+                                        dismiss()
+                                        store.openVideo(s.toMediaItem(), queue: [s.toMediaItem()])
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: "link")
+                                                .foregroundColor(p.accent)
+                                                .frame(width: 36, height: 36)
+                                                .background(p.accent.opacity(0.14))
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(s.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
+                                                Text(s.urlString).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(9)
+                                        .gpCard()
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
                     }
-
-                    if !q.isEmpty && videoMatches.isEmpty && musicMatches.isEmpty && channelMatches.isEmpty && streamMatches.isEmpty {
-                        ContentUnavailableFallback(title: "No Matches", message: "No \(activeScope.label.lowercased()) matched \"\(q)\".")
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 32)
                 }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
             }
+            .padding(.top, 8)
             .background(p.background.ignoresSafeArea())
-            .navigationTitle(activeScope == .all ? "Global Search" : "Search \(activeScope.label)")
+            .navigationTitle("Search")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+            .onAppear { focused = true }
         }
     }
-}
 
-private struct ContentUnavailableFallback: View {
-    @Environment(\.gpPalette) private var p
-    let title: String
-    let message: String
-    var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").font(.title2).foregroundColor(p.textSecondary)
-            Text(title).font(GpFont.bold(15)).foregroundColor(p.textPrimary)
-            Text(message).font(GpFont.regular(13)).foregroundColor(p.textSecondary).multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(GpFont.bold(13.5))
+            .foregroundColor(p.textSecondary)
+            .padding(.top, 4)
     }
 }

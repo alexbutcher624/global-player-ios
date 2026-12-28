@@ -4,168 +4,212 @@ import UIKit
 @main
 struct GlobalPlayerApp: App {
     @StateObject private var store = AppStore()
-    @StateObject private var engine = PlayerEngine()
+    @StateObject private var engine = MediaPlayerEngine()
     @Environment(\.colorScheme) private var systemScheme
 
     var body: some Scene {
         WindowGroup {
-            RootContainerView(engine: engine)
+            let palette = GpPalette.resolve(mode: store.themeMode, seed: store.accentSeed, systemScheme: systemScheme)
+            RootShellView()
                 .environmentObject(store)
-                .environment(\.gpPalette, GpPalette.resolve(mode: store.settings.themeMode, seed: store.settings.accentSeed, systemScheme: systemScheme))
-                .preferredColorScheme(preferredScheme)
+                .environmentObject(engine)
+                .environment(\.gpPalette, palette)
+                .tint(palette.accent)
+                .preferredColorScheme(
+                    store.themeMode == .light ? .light : (store.themeMode == .system ? nil : .dark)
+                )
+                .onOpenURL { url in
+                    handleIncomingURL(url)
+                }
                 .onAppear {
-                    engine.attach(store: store)
+                    configureNativeBarAppearance(palette: palette)
+                }
+                .onChange(of: store.themeMode) { _ in
+                    configureNativeBarAppearance(palette: GpPalette.resolve(mode: store.themeMode, seed: store.accentSeed, systemScheme: systemScheme))
+                }
+                .onChange(of: store.accentSeed) { _ in
+                    configureNativeBarAppearance(palette: GpPalette.resolve(mode: store.themeMode, seed: store.accentSeed, systemScheme: systemScheme))
                 }
         }
     }
 
-    private var preferredScheme: ColorScheme? {
-        switch store.settings.themeMode {
-        case .system: return nil
-        case .light: return .light
-        case .dark, .amoled: return .dark
+    private func handleIncomingURL(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        if ext == "m3u" || ext == "m3u8" {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            if let text = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) {
+                let src = IptvSource(name: url.deletingPathExtension().lastPathComponent, type: .m3uFile, urlOrPath: url.lastPathComponent)
+                store.iptvSources.append(src)
+                let res = M3uParser.parse(content: text, sourceId: src.id)
+                store.saveIptvCache(sourceId: src.id, items: res.items)
+                store.showToast("Imported \(res.items.count) IPTV items")
+            }
+        } else if url.isFileURL {
+            store.importMediaFiles(urls: [url])
+        } else {
+            let parsed = PipeURLParser.parse(url.absoluteString)
+            let item = MediaItemModel(
+                id: "open_\(abs(parsed.urlString.hashValue))",
+                title: url.lastPathComponent.isEmpty ? "Stream" : url.lastPathComponent,
+                uriString: parsed.urlString,
+                isVideo: true,
+                isRemote: true,
+                httpHeaders: parsed.headers,
+                sourceType: .stream
+            )
+            store.openVideo(item, queue: [item])
+        }
+    }
+
+    private func configureNativeBarAppearance(palette: GpPalette) {
+        let nav = UINavigationBarAppearance()
+        nav.configureWithOpaqueBackground()
+        nav.backgroundColor = UIColor(palette.background)
+        nav.shadowColor = .clear
+        nav.titleTextAttributes = [
+            .font: UIFont(name: "PlusJakartaSans-Bold", size: 17) ?? UIFont.boldSystemFont(ofSize: 17),
+            .foregroundColor: UIColor(palette.textPrimary)
+        ]
+        nav.largeTitleTextAttributes = [
+            .font: UIFont(name: "PlusJakartaSans-ExtraBold", size: 30) ?? UIFont.boldSystemFont(ofSize: 30),
+            .foregroundColor: UIColor(palette.textPrimary)
+        ]
+        UINavigationBar.appearance().standardAppearance = nav
+        UINavigationBar.appearance().scrollEdgeAppearance = nav
+        UINavigationBar.appearance().compactAppearance = nav
+
+        let tab = UITabBarAppearance()
+        tab.configureWithDefaultBackground()
+        tab.shadowColor = UIColor.clear
+        UITabBar.appearance().standardAppearance = tab
+        if #available(iOS 15.0, *) {
+            UITabBar.appearance().scrollEdgeAppearance = tab
         }
     }
 }
 
-private enum AppTab: String, CaseIterable, Identifiable {
+enum AppTab: String, CaseIterable, Identifiable {
     case videos, music, iptv, streams, more
     var id: String { rawValue }
     var title: String {
         switch self {
         case .videos: return "Videos"
         case .music: return "Music"
-        case .iptv: return "Live TV"
+        case .iptv: return "IPTV"
         case .streams: return "Streams"
         case .more: return "More"
         }
     }
     var icon: String {
         switch self {
-        case .videos: return "play.rectangle.fill"
+        case .videos: return "film.stack"
         case .music: return "music.note"
-        case .iptv: return "tv.fill"
-        case .streams: return "link"
-        case .more: return "ellipsis.circle.fill"
+        case .iptv: return "tv"
+        case .streams: return "dot.radiowaves.left.and.right"
+        case .more: return "square.grid.2x2"
         }
     }
 }
 
-struct RootContainerView: View {
+struct RootShellView: View {
     @Environment(\.gpPalette) private var p
     @Environment(\.horizontalSizeClass) private var sizeClass
     @EnvironmentObject private var store: AppStore
-    @ObservedObject var engine: PlayerEngine
+    @EnvironmentObject private var engine: MediaPlayerEngine
 
     @State private var selectedTab: AppTab = .videos
-    @State private var clipboardStreamURL: String? = nil
 
     var body: some View {
-        Group {
+        ZStack(alignment: .top) {
             if sizeClass == .regular {
-                // iPadOS split sidebar layout
+                // Native iPadOS NavigationSplitView sidebar
                 NavigationSplitView {
                     List(AppTab.allCases, selection: Binding(
-                        get: { selectedTab },
+                        get: { Optional(selectedTab) },
                         set: { if let t = $0 { selectedTab = t } }
                     )) { tab in
                         Label(tab.title, systemImage: tab.icon)
                             .font(GpFont.semibold(15))
                             .tag(tab)
                     }
+                    .listStyle(.sidebar)
                     .navigationTitle("Global Player")
-                    .tint(p.accent)
                 } detail: {
                     tabContent(selectedTab)
-                        .overlay(alignment: .bottom) {
-                            if engine.currentItem != nil {
-                                MiniPlayerBar(engine: engine) {
-                                    if engine.currentItem?.isMusic == true { store.presentNowPlaying = true }
-                                    else { store.presentVideoPlayer = true }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.bottom, 14)
-                            }
+                        .safeAreaInset(edge: .bottom) {
+                            miniBar
                         }
                 }
-                .tint(p.accent)
             } else {
-                // iPhone tabbed layout with floating MiniPlayerBar
-                ZStack(alignment: .bottom) {
-                    tabContent(selectedTab)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Native iPhone TabView (clean system translucent tab bar — zero chunky borders!)
+                TabView(selection: $selectedTab) {
+                    VideosView()
+                        .safeAreaInset(edge: .bottom) { miniBar }
+                        .tabItem { Label(AppTab.videos.title, systemImage: AppTab.videos.icon) }
+                        .tag(AppTab.videos)
 
-                    VStack(spacing: 8) {
-                        MiniPlayerBar(engine: engine) {
-                            if engine.currentItem?.isMusic == true { store.presentNowPlaying = true }
-                            else { store.presentVideoPlayer = true }
-                        }
-                        floatingTabBar
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
+                    MusicView()
+                        .safeAreaInset(edge: .bottom) { miniBar }
+                        .tabItem { Label(AppTab.music.title, systemImage: AppTab.music.icon) }
+                        .tag(AppTab.music)
+
+                    IptvView()
+                        .safeAreaInset(edge: .bottom) { miniBar }
+                        .tabItem { Label(AppTab.iptv.title, systemImage: AppTab.iptv.icon) }
+                        .tag(AppTab.iptv)
+
+                    StreamsView()
+                        .safeAreaInset(edge: .bottom) { miniBar }
+                        .tabItem { Label(AppTab.streams.title, systemImage: AppTab.streams.icon) }
+                        .tag(AppTab.streams)
+
+                    ToolsHubView()
+                        .safeAreaInset(edge: .bottom) { miniBar }
+                        .tabItem { Label(AppTab.more.title, systemImage: AppTab.more.icon) }
+                        .tag(AppTab.more)
                 }
-                .ignoresSafeArea(.keyboard, edges: .bottom)
+            }
+
+            // Toast Overlay
+            if let msg = store.toastMessage {
+                Text(msg)
+                    .font(GpFont.semibold(13))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(Color.black.opacity(0.84))
+                    .clipShape(Capsule())
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(99)
             }
         }
-        .fullScreenCover(isPresented: $store.presentVideoPlayer) {
-            VideoPlayerView(engine: engine)
+        .animation(.spring(response: 0.28), value: store.toastMessage)
+        .fullScreenCover(isPresented: $store.isShowingVideoPlayer) {
+            VideoPlayerView()
                 .environmentObject(store)
+                .environmentObject(engine)
                 .environment(\.gpPalette, p)
         }
-        .sheet(isPresented: $store.presentNowPlaying) {
-            NowPlayingView(engine: engine)
+        .sheet(isPresented: $store.isShowingNowPlaying) {
+            NowPlayingView()
                 .environmentObject(store)
+                .environmentObject(engine)
                 .environment(\.gpPalette, p)
         }
-        .sheet(isPresented: $store.showEqualizerSheet) {
-            EqualizerSheet()
-                .environmentObject(store)
-                .environment(\.gpPalette, p)
-        }
-        .alert("Play copied link?", isPresented: Binding(
-            get: { clipboardStreamURL != nil },
-            set: { if !$0 { clipboardStreamURL = nil } }
-        )) {
-            Button("Play") {
-                if let u = clipboardStreamURL {
-                    let media = MediaItemModel(
-                        id: u, urlString: u, title: "Clipboard Stream", subtitle: "Stream",
-                        folderName: "Streams", fileExtension: "m3u8", durationSec: 0, sizeBytes: 0,
-                        width: 0, height: 0, dateAdded: Date(), isMusic: false, artworkURL: nil
-                    )
-                    engine.playQueue([media], startIndex: 0)
-                    store.presentVideoPlayer = true
+    }
+
+    @ViewBuilder
+    private var miniBar: some View {
+        MiniPlayerBar {
+            if let item = engine.currentItem {
+                if item.isVideo {
+                    store.activeVideoItem = item
+                    store.isShowingVideoPlayer = true
+                } else {
+                    store.isShowingNowPlaying = true
                 }
-                clipboardStreamURL = nil
-            }
-            Button("Ignore", role: .cancel) { clipboardStreamURL = nil }
-        } message: {
-            Text(clipboardStreamURL ?? "")
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            guard store.settings.clipboardLinkDetection else { return }
-            if let str = UIPasteboard.general.string, FormatUtils.isSupportedStreamURL(str) {
-                clipboardStreamURL = str.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        .onOpenURL { url in
-            if url.isFileURL {
-                let targetDir = url.pathExtension.lowercased() == "mp3" || url.pathExtension.lowercased() == "m4a"
-                    ? store.musicDir : store.videosDir
-                if let copied = try? store.importFile(from: url, into: targetDir),
-                   let item = store.localVideos.first(where: { $0.url == copied }) ?? store.localMusic.first(where: { $0.url == copied }) {
-                    engine.playQueue([item], startIndex: 0)
-                    if item.isMusic { store.presentNowPlaying = true } else { store.presentVideoPlayer = true }
-                }
-            } else if FormatUtils.isSupportedStreamURL(url.absoluteString) {
-                let media = MediaItemModel(
-                    id: url.absoluteString, urlString: url.absoluteString, title: url.lastPathComponent.isEmpty ? "Stream" : url.lastPathComponent,
-                    subtitle: "Opened URL", folderName: "Streams", fileExtension: url.pathExtension,
-                    durationSec: 0, sizeBytes: 0, width: 0, height: 0, dateAdded: Date(), isMusic: false, artworkURL: nil
-                )
-                engine.playQueue([media], startIndex: 0)
-                store.presentVideoPlayer = true
             }
         }
     }
@@ -173,38 +217,11 @@ struct RootContainerView: View {
     @ViewBuilder
     private func tabContent(_ tab: AppTab) -> some View {
         switch tab {
-        case .videos: VideosView(engine: engine)
-        case .music: MusicView(engine: engine)
-        case .iptv: IptvView(engine: engine)
-        case .streams: StreamsView(engine: engine)
-        case .more: MoreHubView(engine: engine)
+        case .videos: VideosView()
+        case .music: MusicView()
+        case .iptv: IptvView()
+        case .streams: StreamsView()
+        case .more: ToolsHubView()
         }
-    }
-
-    private var floatingTabBar: some View {
-        HStack(spacing: 4) {
-            ForEach(AppTab.allCases) { tab in
-                let active = selectedTab == tab
-                Button { selectedTab = tab } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 18, weight: active ? .bold : .regular))
-                        Text(tab.title)
-                            .font(active ? GpFont.bold(10) : GpFont.medium(10))
-                    }
-                    .foregroundColor(active ? p.accent : p.textSecondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(active ? p.accent.opacity(0.14) : Color.clear)
-                    .clipShape(Capsule())
-                }
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial)
-        .background(p.surface.opacity(0.84))
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(p.hairline, lineWidth: 1))
     }
 }

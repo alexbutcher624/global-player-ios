@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 extension Color {
     init(hex: UInt32, alpha: Double = 1.0) {
@@ -17,8 +18,10 @@ struct GpPalette {
     let background: Color
     let surface: Color
     let surfaceHigh: Color
+    let surfaceGrouped: Color
     let textPrimary: Color
     let textSecondary: Color
+    let textTertiary: Color
     let hairline: Color
     let success = Color(hex: 0x10B981)
     let warning = Color(hex: 0xF5B942)
@@ -35,17 +38,22 @@ struct GpPalette {
         let accent = Color(hex: seed.hex)
         let onAccent: Color = (seed == .mono || seed == .gold || seed == .mint) ? .black : .white
         if dark {
+            let bg = amoled ? Color.black : Color(hex: seed.backgroundHex)
+            let surf = amoled ? Color(hex: 0x111114) : Color(hex: seed.cardHex)
+            let high = amoled ? Color(hex: 0x1C1C22) : Color(hex: seed.cardHex).mixWhite(0.07)
             return GpPalette(
                 isDark: true,
                 isAmoled: amoled,
                 accent: accent,
                 onAccent: onAccent,
-                background: amoled ? .black : Color(hex: seed.backgroundHex),
-                surface: amoled ? Color(hex: 0x0B0B0E) : Color(hex: seed.cardHex),
-                surfaceHigh: amoled ? Color(hex: 0x16161B) : Color(hex: seed.cardHex).opacity(0.95).mixWhite(0.06),
+                background: bg,
+                surface: surf,
+                surfaceHigh: high,
+                surfaceGrouped: bg,
                 textPrimary: Color(hex: 0xF5F5F7),
                 textSecondary: Color(hex: 0xA1A1AA),
-                hairline: Color.white.opacity(0.11)
+                textTertiary: Color(hex: 0x71717A),
+                hairline: Color.white.opacity(0.09)
             )
         } else {
             return GpPalette(
@@ -53,12 +61,14 @@ struct GpPalette {
                 isAmoled: false,
                 accent: accent,
                 onAccent: onAccent,
-                background: Color(hex: 0xFAFAFB),
+                background: Color(hex: 0xF4F4F6),
                 surface: .white,
-                surfaceHigh: Color(hex: 0xF1F1F4),
+                surfaceHigh: Color(hex: 0xEBEBEF),
+                surfaceGrouped: Color(hex: 0xF4F4F6),
                 textPrimary: Color(hex: 0x111113),
                 textSecondary: Color(hex: 0x52525B),
-                hairline: Color.black.opacity(0.08)
+                textTertiary: Color(hex: 0x8E8E93),
+                hairline: Color.black.opacity(0.07)
             )
         }
     }
@@ -96,18 +106,91 @@ extension EnvironmentValues {
     }
 }
 
+/// Clean borderless iOS HIG grouped surface card (no chunky outlines).
+struct GpSurfaceModifier: ViewModifier {
+    @Environment(\.gpPalette) private var p
+    var cornerRadius: CGFloat = 16
+    var elevated: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(elevated ? p.surfaceHigh : p.surface)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .shadow(color: p.isDark ? .clear : Color.black.opacity(0.04), radius: 8, y: 2)
+    }
+}
+
+extension View {
+    func gpCard(cornerRadius: CGFloat = 16, elevated: Bool = false) -> some View {
+        modifier(GpSurfaceModifier(cornerRadius: cornerRadius, elevated: elevated))
+    }
+}
+
+/// Clean tonal circular icon button — zero heavy border ring.
+struct GpIconCircleButton: View {
+    @Environment(\.gpPalette) private var p
+    let icon: String
+    var size: CGFloat = 36
+    var tint: Color? = nil
+    var background: Color? = nil
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundColor(tint ?? p.textPrimary)
+                .frame(width: size, height: size)
+                .background(background ?? p.surfaceHigh)
+                .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Clean compact pill chip — filled tonal background, never bordered chunky boxes.
+struct GpPillChip: View {
+    @Environment(\.gpPalette) private var p
+    let title: String
+    var icon: String? = nil
+    var selected: Bool = false
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                Text(title)
+                    .font(GpFont.semibold(12.5))
+                    .lineLimit(1)
+            }
+            .foregroundColor(selected ? p.onAccent : p.textPrimary)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 7)
+            .background(selected ? p.accent : p.surfaceHigh)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct GlobalPlayerLogoView: View {
     var size: CGFloat = 48
 
     var body: some View {
         ZStack {
+            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                .fill(Color(hex: 0x09090B))
             Circle()
                 .fill(
                     RadialGradient(
-                        colors: [Color(hex: 0xF43F5E).opacity(0.28), Color(hex: 0x09090B)],
+                        colors: [Color(hex: 0xF43F5E).opacity(0.32), .clear],
                         center: .center,
                         startRadius: 2,
-                        endRadius: size * 0.55
+                        endRadius: size * 0.48
                     )
                 )
             Circle()
@@ -117,14 +200,14 @@ struct GlobalPlayerLogoView: View {
                         colors: [Color(hex: 0xF43F5E), Color(hex: 0xFB923C), Color(hex: 0xF5B942), Color(hex: 0xF43F5E)],
                         center: .center
                     ),
-                    style: StrokeStyle(lineWidth: max(2.5, size * 0.085), lineCap: .round)
+                    style: StrokeStyle(lineWidth: max(2.5, size * 0.08), lineCap: .round)
                 )
                 .rotationEffect(.degrees(-50))
-                .padding(size * 0.1)
+                .padding(size * 0.14)
             Image(systemName: "play.fill")
-                .font(.system(size: size * 0.34, weight: .bold))
+                .font(.system(size: size * 0.30, weight: .bold))
                 .foregroundColor(.white)
-                .offset(x: size * 0.03)
+                .offset(x: size * 0.028)
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
@@ -134,14 +217,15 @@ struct GlobalPlayerLogoView: View {
 struct BadgePill: View {
     let text: String
     var color: Color = Color(hex: 0xF43F5E)
+    var textColor: Color = .white
 
     var body: some View {
         Text(text)
             .font(GpFont.bold(9.5))
-            .foregroundColor(.white)
+            .foregroundColor(textColor)
             .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.9))
+            .padding(.vertical, 2.5)
+            .background(color.opacity(0.92))
             .clipShape(Capsule())
     }
 }
@@ -153,15 +237,17 @@ struct EmptyStateView: View {
     let subtitle: String
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+    var secondaryTitle: String? = nil
+    var secondaryAction: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 14) {
             ZStack {
                 Circle()
                     .fill(p.accent.opacity(0.14))
-                    .frame(width: 72, height: 72)
+                    .frame(width: 68, height: 68)
                 Image(systemName: icon)
-                    .font(.system(size: 28, weight: .semibold))
+                    .font(.system(size: 26, weight: .semibold))
                     .foregroundColor(p.accent)
             }
             Text(title)
@@ -173,20 +259,37 @@ struct EmptyStateView: View {
                 .foregroundColor(p.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
-            if let actionTitle, let action {
-                Button(action: action) {
-                    Text(actionTitle)
-                        .font(GpFont.semibold(14))
-                        .foregroundColor(p.onAccent)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(p.accent)
-                        .clipShape(Capsule())
+            if actionTitle != nil || secondaryTitle != nil {
+                HStack(spacing: 10) {
+                    if let actionTitle, let action {
+                        Button(action: action) {
+                            Text(actionTitle)
+                                .font(GpFont.semibold(13.5))
+                                .foregroundColor(p.onAccent)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(p.accent)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let secondaryTitle, let secondaryAction {
+                        Button(action: secondaryAction) {
+                            Text(secondaryTitle)
+                                .font(GpFont.semibold(13.5))
+                                .foregroundColor(p.textPrimary)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(p.surfaceHigh)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.top, 4)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 48)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 44)
     }
 }
