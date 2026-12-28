@@ -3,7 +3,6 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(\.gpPalette) private var p
     @EnvironmentObject private var store: AppStore
-    @EnvironmentObject private var engine: MediaPlayerEngine
 
     @State private var showEq = false
 
@@ -13,14 +12,11 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // Appearance 2x2 Mode Cards
                 sectionHeader("Appearance")
                 LazyVGrid(columns: modeCols, spacing: 10) {
                     ForEach(ThemeMode.allCases) { m in
                         let selected = store.themeMode == m
-                        Button {
-                            store.themeMode = m
-                        } label: {
+                        Button { store.themeMode = m } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: m.icon)
                                     .font(.system(size: 16, weight: .semibold))
@@ -43,26 +39,17 @@ struct SettingsView: View {
                     }
                 }
 
-                // 14 Studio Accent Swatches
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("Studio Palette")
-                            .font(GpFont.semibold(13.5))
-                            .foregroundColor(p.textPrimary)
+                        Text("Studio Palette").font(GpFont.semibold(13.5)).foregroundColor(p.textPrimary)
                         Spacer()
-                        Text(store.accentSeed.displayName)
-                            .font(GpFont.semibold(12.5))
-                            .foregroundColor(p.accent)
+                        Text(store.accentSeed.displayName).font(GpFont.semibold(12.5)).foregroundColor(p.accent)
                     }
                     LazyVGrid(columns: swatchCols, spacing: 10) {
                         ForEach(AccentSeed.allCases) { seed in
-                            Button {
-                                store.accentSeed = seed
-                            } label: {
+                            Button { store.accentSeed = seed } label: {
                                 ZStack {
-                                    Circle()
-                                        .fill(Color(hex: seed.hex))
-                                        .frame(width: 34, height: 34)
+                                    Circle().fill(Color(hex: seed.hex)).frame(width: 34, height: 34)
                                     if store.accentSeed == seed {
                                         Image(systemName: "checkmark")
                                             .font(.system(size: 13, weight: .bold))
@@ -77,38 +64,34 @@ struct SettingsView: View {
                 .padding(14)
                 .gpCard()
 
-                // Engine & Decoder
-                sectionHeader("Playback Engine (VLCKit + AVPlayer)")
+                // Global Engine Tuning (no raw VLC/AVPlayer switches!)
+                sectionHeader("Global Engine")
                 VStack(spacing: 12) {
-                    Picker("Default Engine", selection: $store.engineMode) {
-                        ForEach(PlaybackEngineMode.allCases) { mode in
+                    Picker("Streaming Profile", selection: $store.playbackProfile) {
+                        ForEach(PlaybackProfile.allCases) { mode in
                             Text(mode.label).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
-                    Text(store.engineMode.detail)
+                    Text(store.playbackProfile.detail)
                         .font(GpFont.regular(12))
                         .foregroundColor(p.textSecondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     Divider().overlay(p.hairline)
-                    Toggle("Hardware Decoding (VideoToolbox)", isOn: $store.hwDecoding)
-                        .font(GpFont.medium(14))
+                    Toggle("Hardware Acceleration", isOn: $store.hwDecoding).font(GpFont.medium(14))
                     Picker("Deinterlace", selection: $store.deinterlaceMode) {
                         ForEach(DeinterlaceMode.allCases) { d in Text(d.label).tag(d) }
-                    }
-                    .font(GpFont.medium(14))
-                    Stepper("Network Cache: \(store.networkCachingMs) ms", value: $store.networkCachingMs, in: 500...8000, step: 250)
+                    }.font(GpFont.medium(14))
+                    Stepper("Stream Buffer: \(store.networkCachingMs) ms", value: $store.networkCachingMs, in: 500...8000, step: 250)
                         .font(GpFont.medium(14))
                     Picker("Xtream Live Format", selection: $store.xtreamLiveExt) {
                         ForEach(XtreamLiveExt.allCases) { e in Text(e.label).tag(e) }
-                    }
-                    .font(GpFont.medium(14))
+                    }.font(GpFont.medium(14))
                 }
                 .padding(14)
                 .gpCard()
 
-                // Auto-Scan Device Media
                 sectionHeader("Auto-Detect Device Media")
                 VStack(spacing: 12) {
                     Toggle("Scan Photo Library Videos", isOn: $store.autoScanPhotos)
@@ -124,8 +107,7 @@ struct SettingsView: View {
                     NavigationLink { LinkedFoldersView() } label: {
                         HStack {
                             Text("Manage Linked Folders (\(store.linkedFolders.count))")
-                                .font(GpFont.medium(14))
-                                .foregroundColor(p.textPrimary)
+                                .font(GpFont.medium(14)).foregroundColor(p.textPrimary)
                             Spacer()
                             Image(systemName: "chevron.right").foregroundColor(p.textTertiary)
                         }
@@ -134,22 +116,15 @@ struct SettingsView: View {
                 .padding(14)
                 .gpCard()
 
-                // Player & PiP & Gestures
                 sectionHeader("Player, PiP & Gestures")
                 VStack(spacing: 12) {
-                    Toggle("Auto Picture-in-Picture (AVPlayer)", isOn: $store.autoPipEnabled)
-                        .font(GpFont.medium(14))
-                    Text("Native iOS PiP activates automatically on AVPlayer playback (Photos, Music, MP4/MOV, FairPlay HLS). VLC/FFmpeg playback continues seamlessly as background audio.")
-                        .font(GpFont.regular(11.5))
-                        .foregroundColor(p.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Divider().overlay(p.hairline)
+                    Toggle("Auto Picture-in-Picture", isOn: $store.autoPipEnabled).font(GpFont.medium(14))
                     Toggle("Pin Subtitles Outside Zoom/Pan", isOn: $store.pinSubtitlesOutsideZoom).font(GpFont.medium(14))
                     Toggle("Background Audio Playback", isOn: $store.backgroundAudioEnabled).font(GpFont.medium(14))
                     Toggle("Swipe Left for Brightness", isOn: $store.gestureBrightnessEnabled).font(GpFont.medium(14))
                     Toggle("Swipe Right for Volume / Boost", isOn: $store.gestureVolumeEnabled).font(GpFont.medium(14))
                     Toggle("Horizontal Swipe to Seek", isOn: $store.gestureSeekEnabled).font(GpFont.medium(14))
-                    Toggle("Hold to 2× Speed", isOn: $store.longPress2xEnabled).font(GpFont.medium(14))
+                    Toggle("Hold (0.45s) for 2× Speed", isOn: $store.longPress2xEnabled).font(GpFont.medium(14))
                     Stepper("Seek Step: \(store.seekStepSeconds)s", value: $store.seekStepSeconds, in: 5...60, step: 5).font(GpFont.medium(14))
                     Picker("Resume Playback", selection: $store.resumeMode) {
                         ForEach(ResumeMode.allCases) { r in Text(r.label).tag(r) }
@@ -161,14 +136,12 @@ struct SettingsView: View {
                 .padding(14)
                 .gpCard()
 
-                // Subtitles & Audio
                 sectionHeader("Audio & Subtitles")
                 VStack(spacing: 12) {
                     Button { showEq = true } label: {
                         HStack {
-                            Label("Open 10-Band VLC Equalizer", systemImage: "slider.vertical.3")
-                                .font(GpFont.semibold(14))
-                                .foregroundColor(p.textPrimary)
+                            Label("Open 10-Band Equalizer", systemImage: "slider.vertical.3")
+                                .font(GpFont.semibold(14)).foregroundColor(p.textPrimary)
                             Spacer()
                             Text(store.eqPresetName).font(GpFont.medium(12.5)).foregroundColor(p.accent)
                         }
@@ -186,7 +159,6 @@ struct SettingsView: View {
                 .padding(14)
                 .gpCard()
 
-                // Proxy
                 sectionHeader("Network Proxy")
                 VStack(spacing: 10) {
                     Picker("Proxy Type", selection: $store.proxyType) {
@@ -210,7 +182,6 @@ struct SettingsView: View {
                 .padding(14)
                 .gpCard()
 
-                // Privacy & Vault
                 sectionHeader("Privacy")
                 VStack(spacing: 12) {
                     Toggle("Face ID for Private Vault", isOn: $store.vaultFaceIdEnabled).font(GpFont.medium(14))
@@ -269,54 +240,36 @@ struct AboutView: View {
                     .padding(.top, 12)
 
                 VStack(spacing: 5) {
-                    Text("Global Player")
-                        .font(GpFont.extraBold(24))
-                        .foregroundColor(p.textPrimary)
-                    Text("iOS & iPadOS · Version \(AppConstants.appVersion)")
-                        .font(GpFont.medium(13))
-                        .foregroundColor(p.textSecondary)
-                    Text(AppConstants.developerCredit)
-                        .font(GpFont.bold(15))
-                        .foregroundColor(p.accent)
-                        .padding(.top, 4)
+                    Text("Global Player").font(GpFont.extraBold(24)).foregroundColor(p.textPrimary)
+                    Text("iOS & iPadOS · Version \(AppConstants.appVersion)").font(GpFont.medium(13)).foregroundColor(p.textSecondary)
+                    Text(AppConstants.developerCredit).font(GpFont.bold(15)).foregroundColor(p.accent).padding(.top, 4)
                 }
 
-                // Support / Donate & Contact Developer
                 VStack(spacing: 12) {
-                    Text("Support Open-Source Development")
-                        .font(GpFont.bold(15.5))
-                        .foregroundColor(p.textPrimary)
+                    Text("Support Open-Source Development").font(GpFont.bold(15.5)).foregroundColor(p.textPrimary)
                     Text("Help keep Global Player free, fast, and open source! Donations and feedback directly support future updates and projects.")
-                        .font(GpFont.regular(13))
-                        .foregroundColor(p.textSecondary)
-                        .multilineTextAlignment(.center)
+                        .font(GpFont.regular(13)).foregroundColor(p.textSecondary).multilineTextAlignment(.center)
                     Button(action: openTelegram) {
                         HStack(spacing: 8) {
                             Image(systemName: "paperplane.fill")
                             Text("Contact Developer · \(AppConstants.telegramHandle)")
                         }
-                        .font(GpFont.bold(14))
-                        .foregroundColor(p.onAccent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .background(p.accent)
-                        .clipShape(Capsule())
+                        .font(GpFont.bold(14)).foregroundColor(p.onAccent)
+                        .frame(maxWidth: .infinity).padding(.vertical, 13)
+                        .background(p.accent).clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
                 .padding(18)
                 .gpCard()
 
-                // Honest Engine & DRM Notes
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Engine & Platform Compatibility")
-                        .font(GpFont.bold(14.5))
-                        .foregroundColor(p.textPrimary)
-                    Text("• Built-in VLCKit 3.6 (libVLC + FFmpeg) handles MKV, AVI, MPEG-TS, FLV, WMV, WebM, FLAC, Opus, DTS, AC3, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP & IPTV natively inside the app.")
+                    Text("Global Engine & Compatibility").font(GpFont.bold(14.5)).foregroundColor(p.textPrimary)
+                    Text("• Unified Global Engine plays MKV, AVI, MPEG-TS, FLV, WMV, WebM, MP4, MOV, FLAC, Opus, DTS, AC3, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP, Xtream Codes, Stalker Portal (MAC), PLS, XSPF & M3U snippets automatically.")
                         .font(GpFont.regular(12.5)).foregroundColor(p.textSecondary)
-                    Text("• Apple AVPlayer handles Photo Library, Music Library, MP4/MOV/M4V, and FairPlay HLS with hardware Picture-in-Picture.")
+                    Text("• Built-in ClearKey DASH (.mpd) Decryptor: supports hex KID:KEY, KID:KEY:IV, Base64, W3C JSON keys, and remote ClearKey license URLs directly on-device via CommonCrypto AES-128 (cenc CTR & cbcs CBC).")
                         .font(GpFont.regular(12.5)).foregroundColor(p.textSecondary)
-                    Text("• DRM Note: Apple does not provide Widevine L1 or PlayReady hardware CDMs/TEEs on iOS/iPadOS. ClearKey metadata is parsed and displayed honestly; encrypted CENC DASH segments are not supported by libVLC 3.6 on iOS.")
+                    Text("• Apple FairPlay HLS is hardware-supported. Widevine L1 & PlayReady require proprietary hardware CDMs/TEEs that Apple does not ship on iOS/iPadOS, so no iOS app can decrypt those.")
                         .font(GpFont.regular(12.5)).foregroundColor(p.textSecondary)
                 }
                 .padding(16)
@@ -324,8 +277,7 @@ struct AboutView: View {
                 .gpCard()
 
                 Text(AppConstants.legalDisclaimer)
-                    .font(GpFont.medium(12))
-                    .foregroundColor(p.textTertiary)
+                    .font(GpFont.medium(12)).foregroundColor(p.textTertiary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 30)

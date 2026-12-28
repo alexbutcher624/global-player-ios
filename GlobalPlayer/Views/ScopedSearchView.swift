@@ -158,13 +158,9 @@ struct ScopedSearchView: View {
                                         let st = store
                                         let en = engine
                                         dismiss()
-                                        Task {
-                                            if let url = await st.resolvePlayableURL(for: m) {
-                                                en.applySettings(store: st)
-                                                en.load(item: m, queue: queueSnap, resolvedURL: url, preferredMode: st.engineMode)
-                                                st.isShowingNowPlaying = true
-                                            }
-                                        }
+                                        en.applySettings(store: st)
+                                        en.loadItem(item: m, queue: queueSnap, store: st)
+                                        st.isShowingNowPlaying = true
                                     } label: {
                                         HStack(spacing: 12) {
                                             MusicArtworkView(item: m, size: 44, cornerRadius: 9)

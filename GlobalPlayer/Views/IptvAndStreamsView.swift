@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - IPTV Playlists View (VLC Engine + .ts/.m3u8 Fallback + DRM Badges)
+// MARK: - IPTV Hub (M3U, Xtream, Stalker Portal, Snippet, PLS, XSPF + ClearKey + Live EPG)
 struct IptvView: View {
     @Environment(\.gpPalette) private var p
     @EnvironmentObject private var store: AppStore
@@ -16,7 +16,7 @@ struct IptvView: View {
     @State private var showSearch = false
     @State private var showEpg = false
     @State private var selectedSeries: PlaylistItem? = nil
-    @State private var showM3uFilePicker = false
+    @State private var showFilePicker = false
 
     private var activeSource: IptvSource? {
         store.iptvSources.first { $0.id == store.activeIptvSourceId } ?? store.iptvSources.first
@@ -29,8 +29,7 @@ struct IptvView: View {
     }
 
     private var groups: [String] {
-        let unique = Set(kindItems.map { $0.group })
-        return ["All"] + unique.sorted()
+        ["All"] + Set(kindItems.map { $0.group }).sorted()
     }
 
     private var displayedItems: [PlaylistItem] {
@@ -47,14 +46,13 @@ struct IptvView: View {
             ZStack {
                 p.background.ignoresSafeArea()
                 VStack(spacing: 10) {
-                    // Source Switcher Strip
                     if !store.iptvSources.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(store.iptvSources) { src in
                                     GpPillChip(
-                                        title: src.name,
-                                        icon: src.type == .xtream ? "server.rack" : "list.bullet.rectangle",
+                                        title: "\(src.name) · \(src.type.shortBadge)",
+                                        icon: src.type.icon,
                                         selected: activeSource?.id == src.id
                                     ) {
                                         store.activeIptvSourceId = src.id
@@ -76,13 +74,20 @@ struct IptvView: View {
                         }
                     }
 
-                    // Kind Switcher (Live / Movies / Series / Favorites)
                     if !store.iptvItems.isEmpty {
                         HStack(spacing: 8) {
                             GpPillChip(title: "Live", selected: selectedKind == .live) { selectedKind = .live; selectedGroup = "All"; pageLimit = 120 }
                             GpPillChip(title: "Movies", selected: selectedKind == .movie) { selectedKind = .movie; selectedGroup = "All"; pageLimit = 120 }
                             GpPillChip(title: "Series", selected: selectedKind == .series) { selectedKind = .series; selectedGroup = "All"; pageLimit = 120 }
                             Spacer()
+                            GpIconCircleButton(
+                                icon: store.iptvLayoutMode == .list ? "square.grid.2x2" : "list.bullet",
+                                size: 34
+                            ) {
+                                withAnimation(.spring(response: 0.25)) {
+                                    store.iptvLayoutMode = store.iptvLayoutMode == .list ? .grid : .list
+                                }
+                            }
                             GpIconCircleButton(
                                 icon: favoritesOnly ? "heart.fill" : "heart",
                                 size: 34,
@@ -109,7 +114,7 @@ struct IptvView: View {
                     if isLoading {
                         VStack(spacing: 12) {
                             ProgressView().tint(p.accent).scaleEffect(1.2)
-                            Text("Loading playlist…").font(GpFont.medium(13.5)).foregroundColor(p.textSecondary)
+                            Text("Syncing playlist…").font(GpFont.medium(13.5)).foregroundColor(p.textSecondary)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if let err = errorMsg {
@@ -124,41 +129,45 @@ struct IptvView: View {
                         EmptyStateView(
                             icon: "tv.and.mediabox",
                             title: "IPTV Playlists",
-                            subtitle: "Add an M3U/M3U8 link, local playlist file, or Xtream Codes server. Powered by built-in libVLC/FFmpeg with automatic .ts ↔ .m3u8 fallback & header support.",
+                            subtitle: "Add M3U/M3U8, Xtream Codes, Stalker Portal (MAC), PLS/XSPF, or paste raw ClearKey snippets directly — powered by Global Engine with on-device ClearKey DASH decryption.",
                             actionTitle: "Add Playlist",
                             action: { showAddSheet = true },
-                            secondaryTitle: "Import M3U",
-                            secondaryAction: { showM3uFilePicker = true }
+                            secondaryTitle: "Import File",
+                            secondaryAction: { showFilePicker = true }
                         )
                     } else if displayedItems.isEmpty {
                         EmptyStateView(
                             icon: "rectangle.stack",
-                            title: "No Items Here",
-                            subtitle: "Try switching category, turning off Favorites filter, or refreshing this playlist."
+                            title: "No Channels Here",
+                            subtitle: "Try switching category, turning off Favorites filter, or refreshing this source."
                         )
                     } else {
                         ScrollView {
-                            LazyVStack(spacing: 9) {
-                                ForEach(displayedItems) { item in
-                                    iptvRow(item)
+                            if store.iptvLayoutMode == .grid {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 11)], spacing: 11) {
+                                    ForEach(displayedItems) { item in iptvGridTile(item) }
                                 }
-                                if displayedItems.count < totalFilteredCount {
-                                    Button {
-                                        pageLimit += 120
-                                    } label: {
-                                        Text("Load More (\(totalFilteredCount - displayedItems.count) remaining)")
-                                            .font(GpFont.semibold(13.5))
-                                            .foregroundColor(p.accent)
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 12)
-                                            .gpCard()
-                                    }
-                                    .buttonStyle(.plain)
+                                .padding(.horizontal, 16)
+                            } else {
+                                LazyVStack(spacing: 9) {
+                                    ForEach(displayedItems) { item in iptvRow(item) }
                                 }
-                                Spacer(minLength: 96)
+                                .padding(.horizontal, 16)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 4)
+                            if displayedItems.count < totalFilteredCount {
+                                Button { pageLimit += 120 } label: {
+                                    Text("Load More (\(totalFilteredCount - displayedItems.count) remaining)")
+                                        .font(GpFont.semibold(13.5))
+                                        .foregroundColor(p.accent)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .gpCard()
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 10)
+                            }
+                            Spacer(minLength: 96)
                         }
                         .refreshable {
                             if let src = activeSource { await refreshSource(src) }
@@ -173,14 +182,12 @@ struct IptvView: View {
                     Button { showSearch = true } label: {
                         Image(systemName: "magnifyingglass").font(.system(size: 15.5, weight: .semibold)).foregroundColor(p.textPrimary)
                     }
-                    if !store.epgEntries.isEmpty {
-                        Button { showEpg = true } label: {
-                            Image(systemName: "calendar").font(.system(size: 15.5, weight: .semibold)).foregroundColor(p.textPrimary)
-                        }
+                    Button { showEpg = true } label: {
+                        Image(systemName: "calendar").font(.system(size: 15.5, weight: .semibold)).foregroundColor(p.textPrimary)
                     }
                     Menu {
-                        Button { showAddSheet = true } label: { Label("Add M3U URL / Xtream Codes", systemImage: "plus.circle") }
-                        Button { showM3uFilePicker = true } label: { Label("Import Local M3U File", systemImage: "doc.badge.plus") }
+                        Button { showAddSheet = true } label: { Label("Add M3U / Xtream / Stalker / Snippet", systemImage: "plus.circle") }
+                        Button { showFilePicker = true } label: { Label("Import M3U / PLS / XSPF File", systemImage: "doc.badge.plus") }
                         if let src = activeSource {
                             Button { Task { await refreshSource(src) } } label: { Label("Refresh Active Playlist", systemImage: "arrow.clockwise") }
                         }
@@ -196,15 +203,17 @@ struct IptvView: View {
                     Task { await refreshSource(newSrc) }
                 }
             }
-            .sheet(isPresented: $showM3uFilePicker) {
+            .sheet(isPresented: $showFilePicker) {
                 DocumentPicker(types: [.plainText, .data], allowsMultipleSelection: false) { urls in
                     guard let u = urls.first else { return }
                     let scoped = u.startAccessingSecurityScopedResource()
                     defer { if scoped { u.stopAccessingSecurityScopedResource() } }
                     if let content = (try? String(contentsOf: u, encoding: .utf8)) ?? (try? String(contentsOf: u, encoding: .isoLatin1)) {
-                        let src = IptvSource(name: u.deletingPathExtension().lastPathComponent, type: .m3uFile, urlOrPath: u.lastPathComponent)
+                        let ext = u.pathExtension.lowercased()
+                        let type: IptvSourceType = ext == "pls" ? .pls : (ext == "xspf" ? .xspf : .m3uFile)
+                        let src = IptvSource(name: u.deletingPathExtension().lastPathComponent, type: type, urlOrPath: u.lastPathComponent)
                         store.iptvSources.append(src)
-                        let res = M3uParser.parse(content: content, sourceId: src.id)
+                        let res = PlaylistAutoParser.parse(content: content, sourceId: src.id)
                         store.saveIptvCache(sourceId: src.id, items: res.items)
                         store.showToast("Loaded \(res.items.count) items")
                     }
@@ -213,65 +222,50 @@ struct IptvView: View {
             .sheet(isPresented: $showSearch) { ScopedSearchView(initialScope: .iptv) }
             .sheet(isPresented: $showEpg) { EpgView() }
             .sheet(item: $selectedSeries) { series in
-                if let src = activeSource {
-                    SeriesEpisodesSheet(source: src, series: series)
-                }
+                if let src = activeSource { SeriesEpisodesSheet(source: src, series: series) }
             }
         }
     }
 
     private func iptvRow(_ item: PlaylistItem) -> some View {
-        Button {
-            if item.kind == .series {
-                selectedSeries = item
-            } else {
-                let queue = displayedItems.filter { $0.kind != .series }.map { $0.toMediaItem() }
-                store.openVideo(item.toMediaItem(), queue: queue)
-            }
-        } label: {
+        let nowEpg = item.kind == .live ? store.epgNow(for: item.tvgId) : nil
+        return Button { openItem(item) } label: {
             HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(p.surfaceHigh)
-                        .frame(width: 56, height: 42)
-                    if let logo = item.logoUrl, let url = URL(string: logo) {
-                        AsyncImage(url: url) { phase in
-                            if let img = phase.image {
-                                img.resizable().scaledToFit().padding(4)
-                            } else {
-                                Image(systemName: item.kind == .live ? "tv" : "film").foregroundColor(p.textTertiary)
-                            }
-                        }
-                    } else {
-                        Image(systemName: item.kind == .live ? "tv" : (item.kind == .movie ? "film" : "tv.fill"))
-                            .foregroundColor(p.textTertiary)
-                    }
-                }
+                channelArtwork(item, w: 58, h: 44)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.title)
                         .font(GpFont.semibold(14))
                         .foregroundColor(p.textPrimary)
                         .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(item.group)
-                            .font(GpFont.regular(11.5))
-                            .foregroundColor(p.textSecondary)
+                    if let epg = nowEpg {
+                        Text(epg.title)
+                            .font(GpFont.medium(11.5))
+                            .foregroundColor(p.accent)
                             .lineLimit(1)
-                        if let badge = item.drmBadge {
-                            BadgePill(text: badge, color: item.drmInfo?.isSupportedNativelyOnIOS == true ? p.success : p.warning, textColor: .black)
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(p.surfaceHigh).frame(height: 2.5)
+                                Capsule().fill(p.accent).frame(width: geo.size.width * CGFloat(epg.progress), height: 2.5)
+                            }
                         }
-                        if item.kind == .live {
-                            BadgePill(text: "LIVE", color: p.liveRed)
-                        }
-                        if let r = item.rating, !r.isEmpty, r != "0" {
-                            Text("★ \(r)").font(GpFont.semibold(10.5)).foregroundColor(p.warning)
+                        .frame(height: 3)
+                    } else {
+                        HStack(spacing: 6) {
+                            Text(item.group).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
+                            if let badge = item.drmBadge {
+                                BadgePill(text: badge, color: item.drmInfo?.isSupportedNativelyOnIOS == true ? p.success : p.warning, textColor: .black)
+                            }
+                            if item.streamUrl.lowercased().contains(".mpd") {
+                                BadgePill(text: "DASH", color: Color(hex: 0x38BDF8), textColor: .black)
+                            }
+                            if let r = item.rating, !r.isEmpty, r != "0" {
+                                Text("★ \(r)").font(GpFont.semibold(10.5)).foregroundColor(p.warning)
+                            }
                         }
                     }
                 }
                 Spacer()
-                Button {
-                    store.toggleFavorite(item.id)
-                } label: {
+                Button { store.toggleFavorite(item.id) } label: {
                     Image(systemName: store.iptvFavorites.contains(item.id) ? "heart.fill" : "heart")
                         .font(.system(size: 15))
                         .foregroundColor(store.iptvFavorites.contains(item.id) ? p.liveRed : p.textTertiary)
@@ -285,36 +279,97 @@ struct IptvView: View {
         .buttonStyle(.plain)
     }
 
+    private func iptvGridTile(_ item: PlaylistItem) -> some View {
+        Button { openItem(item) } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                ZStack(alignment: .topTrailing) {
+                    channelArtwork(item, w: 160, h: 92)
+                        .frame(maxWidth: .infinity)
+                    if let badge = item.drmBadge {
+                        BadgePill(text: badge, color: item.drmInfo?.isSupportedNativelyOnIOS == true ? p.success : p.warning, textColor: .black)
+                            .padding(6)
+                    }
+                }
+                Text(item.title).font(GpFont.semibold(13)).foregroundColor(p.textPrimary).lineLimit(1)
+                Text(item.group).font(GpFont.regular(11)).foregroundColor(p.textSecondary).lineLimit(1)
+            }
+            .padding(9)
+            .gpCard()
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func channelArtwork(_ item: PlaylistItem, w: CGFloat, h: CGFloat) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(p.surfaceHigh)
+                .frame(width: w, height: h)
+            if let logo = item.logoUrl, let url = URL(string: logo) {
+                AsyncImage(url: url) { phase in
+                    if let img = phase.image {
+                        img.resizable().scaledToFit().padding(4)
+                    } else {
+                        Image(systemName: item.kind == .live ? "tv" : "film").foregroundColor(p.textTertiary)
+                    }
+                }
+            } else {
+                Image(systemName: item.kind == .live ? "tv" : (item.kind == .movie ? "film" : "tv.fill"))
+                    .foregroundColor(p.textTertiary)
+            }
+        }
+    }
+
+    private func openItem(_ item: PlaylistItem) {
+        if item.kind == .series {
+            selectedSeries = item
+        } else {
+            let queue = displayedItems.filter { $0.kind != .series }.map { $0.toMediaItem() }
+            store.openVideo(item.toMediaItem(), queue: queue)
+        }
+    }
+
     private func refreshSource(_ source: IptvSource) async {
         isLoading = true
         errorMsg = nil
         do {
             let session = store.makeNetworkSession()
-            if source.type == .xtream {
+            switch source.type {
+            case .xtream:
                 let items = try await XtreamClient.fetchAll(
                     source: source,
                     session: session,
                     preferredExt: source.preferredLiveExt == .auto ? store.xtreamLiveExt : source.preferredLiveExt
                 )
                 store.saveIptvCache(sourceId: source.id, items: items)
-                store.showToast("Loaded \(items.count) Xtream items")
-            } else if source.type == .m3uUrl {
+                store.showToast("Loaded \(items.count) items")
+            case .stalker:
+                let (items, endpoint) = try await StalkerClient.fetchAll(source: source, session: session)
+                store.updateStalkerEndpoint(sourceId: source.id, endpoint: endpoint)
+                store.saveIptvCache(sourceId: source.id, items: items)
+                store.showToast("Synced \(items.count) Stalker items")
+            case .m3uSnippet:
+                let res = PlaylistAutoParser.parse(content: source.rawSnippet, sourceId: source.id)
+                store.saveIptvCache(sourceId: source.id, items: res.items)
+                store.showToast("Parsed \(res.items.count) items")
+            case .m3uUrl, .pls, .xspf:
                 guard let url = URL(string: source.urlOrPath.trimmingCharacters(in: .whitespaces)) else {
-                    throw NSError(domain: "IPTV", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid M3U URL."])
+                    throw NSError(domain: "IPTV", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid playlist URL."])
                 }
                 var req = URLRequest(url: url)
-                req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/2.0)", forHTTPHeaderField: "User-Agent")
+                req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)", forHTTPHeaderField: "User-Agent")
                 let (data, _) = try await session.data(for: req)
                 guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                    throw NSError(domain: "IPTV", code: -2, userInfo: [NSLocalizedDescriptionKey: "Could not decode playlist text."])
+                    throw NSError(domain: "IPTV", code: -2, userInfo: [NSLocalizedDescriptionKey: "Could not decode playlist."])
                 }
-                let parsed = M3uParser.parse(content: text, sourceId: source.id)
+                let parsed = PlaylistAutoParser.parse(content: text, sourceId: source.id)
                 store.saveIptvCache(sourceId: source.id, items: parsed.items)
                 store.showToast("Loaded \(parsed.items.count) channels")
                 if let epgUrlStr = parsed.epgUrl, let epgUrl = URL(string: epgUrlStr),
                    let (epgData, _) = try? await session.data(from: epgUrl) {
                     store.epgEntries = XmltvParser.parse(data: epgData)
                 }
+            case .m3uFile:
+                store.loadCachedIptv()
             }
         } catch {
             errorMsg = error.localizedDescription
@@ -328,65 +383,93 @@ struct AddIptvSourceSheet: View {
     @Environment(\.dismiss) private var dismiss
     var onAdd: (IptvSource) -> Void
 
-    @State private var mode = 0 // 0 = M3U URL, 1 = Xtream
+    @State private var mode = 0 // 0=M3U/PLS/XSPF, 1=Xtream, 2=Stalker MAC, 3=Paste Snippet
     @State private var name = ""
     @State private var url = ""
     @State private var username = ""
     @State private var password = ""
+    @State private var macAddress = ""
+    @State private var serialNumber = ""
+    @State private var rawSnippet = ""
     @State private var preferredExt: XtreamLiveExt = .auto
 
     var body: some View {
         NavigationStack {
             Form {
-                Picker("Type", selection: $mode) {
-                    Text("M3U / M3U8 URL").tag(0)
-                    Text("Xtream Codes").tag(1)
+                Picker("Playlist Type", selection: $mode) {
+                    Text("M3U").tag(0)
+                    Text("Xtream").tag(1)
+                    Text("Stalker").tag(2)
+                    Text("Snippet").tag(3)
                 }
                 .pickerStyle(.segmented)
 
-                Section("Playlist Info") {
-                    TextField("Name (e.g. Home IPTV)", text: $name)
-                    TextField(mode == 0 ? "https://example.com/playlist.m3u8" : "http://server.example.com:8080", text: $url)
+                Section("Source Info") {
+                    TextField("Name (e.g. Sports IPTV)", text: $name)
+                    if mode != 3 {
+                        TextField(
+                            mode == 0 ? "https://example.com/list.m3u8 (.pls/.xspf)" :
+                            (mode == 1 ? "http://server.example.com:8080" : "http://portal.example.com/c"),
+                            text: $url
+                        )
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                    }
                 }
+
                 if mode == 1 {
-                    Section("Xtream Credentials") {
-                        TextField("Username", text: $username)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
+                    Section("Xtream Codes Login") {
+                        TextField("Username", text: $username).autocorrectionDisabled().textInputAutocapitalization(.never)
                         SecureField("Password", text: $password)
-                        Picker("Live Container", selection: $preferredExt) {
+                        Picker("Live Format", selection: $preferredExt) {
                             ForEach(XtreamLiveExt.allCases) { e in Text(e.label).tag(e) }
                         }
                     }
+                } else if mode == 2 {
+                    Section("Stalker / Ministra (MAG)") {
+                        TextField("MAC Address (e.g. 00:1A:79:XX:XX:XX)", text: $macAddress)
+                            .autocorrectionDisabled().textInputAutocapitalization(.characters)
+                        TextField("Serial Number (optional)", text: $serialNumber)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    }
+                } else if mode == 3 {
+                    Section("Paste M3U / #KODIPROP ClearKey Snippet") {
+                        TextEditor(text: $rawSnippet)
+                            .frame(minHeight: 150)
+                            .font(GpFont.regular(12.5))
+                    }
                 }
+
                 Section {
                     Text(AppConstants.legalDisclaimer)
                         .font(GpFont.regular(12))
                         .foregroundColor(p.textSecondary)
                 }
             }
-            .navigationTitle("Add IPTV Source")
+            .navigationTitle("Add Playlist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add") {
                         let cleanName = name.trimmingCharacters(in: .whitespaces)
-                        let src = IptvSource(
-                            name: cleanName.isEmpty ? (mode == 0 ? "M3U Playlist" : "Xtream Server") : cleanName,
-                            type: mode == 0 ? .m3uUrl : .xtream,
+                        let type: IptvSourceType = mode == 0 ? .m3uUrl : (mode == 1 ? .xtream : (mode == 2 ? .stalker : .m3uSnippet))
+                        let fallbackName = mode == 0 ? "Playlist" : (mode == 1 ? "Xtream" : (mode == 2 ? "Stalker Portal" : "Quick Snippet"))
+                        onAdd(IptvSource(
+                            name: cleanName.isEmpty ? fallbackName : cleanName,
+                            type: type,
                             urlOrPath: url.trimmingCharacters(in: .whitespaces),
                             username: username.trimmingCharacters(in: .whitespaces),
                             password: password.trimmingCharacters(in: .whitespaces),
+                            macAddress: StalkerClient.normalizeMac(macAddress),
+                            serialNumber: serialNumber.trimmingCharacters(in: .whitespaces),
+                            rawSnippet: rawSnippet,
                             preferredLiveExt: preferredExt
-                        )
-                        onAdd(src)
+                        ))
                         dismiss()
                     }
-                    .disabled(url.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(mode == 3 ? rawSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : url.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
         }
@@ -425,15 +508,16 @@ struct SeriesEpisodesSheet: View {
                                 isRemote: true,
                                 folderName: series.title,
                                 codecLabel: ep.containerExt.uppercased(),
-                                sourceType: .iptv
+                                sourceType: .iptv,
+                                iptvSourceId: source.id,
+                                stalkerCmd: ep.stalkerCmd
                             )
                             dismiss()
                             store.openVideo(item, queue: [item])
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("S\(ep.season)E\(ep.episodeNum) · \(ep.title)")
-                                    .font(GpFont.semibold(14))
-                                    .foregroundColor(p.textPrimary)
+                                    .font(GpFont.semibold(14)).foregroundColor(p.textPrimary)
                                 if !ep.durationLabel.isEmpty {
                                     Text(ep.durationLabel).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary)
                                 }
@@ -458,7 +542,7 @@ struct SeriesEpisodesSheet: View {
     }
 }
 
-// MARK: - Direct Network Streams & SMB/FTP/SFTP Launcher
+// MARK: - Direct Network Streams & SMB/FTP/SFTP/ClearKey Launcher
 struct StreamsView: View {
     @Environment(\.gpPalette) private var p
     @EnvironmentObject private var store: AppStore
@@ -476,16 +560,15 @@ struct StreamsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    // Direct URL Input Card
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Play Network Stream")
-                            .font(GpFont.bold(16))
+                        Text("Play Any Stream")
+                            .font(GpFont.bold(16.5))
                             .foregroundColor(p.textPrimary)
-                        Text("Supports HLS, DASH, MPEG-TS, MKV, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP & pipe headers (url|User-Agent=...&Referer=...).")
+                        Text("Supports HLS (.m3u8), DASH (.mpd + ClearKey), MPEG-TS, MKV, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP & pipe headers.")
                             .font(GpFont.regular(12))
                             .foregroundColor(p.textSecondary)
 
-                        TextField("https://… or rtsp://… or smb://…", text: $streamUrl)
+                        TextField("https://… (.m3u8 / .mpd) or rtsp://… or smb://…", text: $streamUrl)
                             .font(GpFont.regular(14))
                             .keyboardType(.URL)
                             .autocorrectionDisabled()
@@ -500,15 +583,16 @@ struct StreamsView: View {
                             .background(p.surfaceHigh)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                        DisclosureGroup("HTTP Headers & ClearKey Metadata", isExpanded: $showHeaders) {
+                        DisclosureGroup("ClearKey & HTTP Headers", isExpanded: $showHeaders) {
                             VStack(spacing: 10) {
+                                TextField("ClearKey (KID:KEY, KID:KEY:IV, JSON, or License URL)", text: $clearKeyInput)
+                                    .font(GpFont.regular(13))
+                                    .autocorrectionDisabled().textInputAutocapitalization(.never)
+                                    .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
                                 TextField("User-Agent (optional)", text: $userAgent)
                                     .font(GpFont.regular(13))
                                     .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
                                 TextField("Referer (optional)", text: $referer)
-                                    .font(GpFont.regular(13))
-                                    .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
-                                TextField("ClearKey KID:KEY hex (optional)", text: $clearKeyInput)
                                     .font(GpFont.regular(13))
                                     .padding(10).background(p.surfaceHigh).clipShape(RoundedRectangle(cornerRadius: 10))
                             }
@@ -520,7 +604,7 @@ struct StreamsView: View {
                         Button(action: playStream) {
                             HStack(spacing: 8) {
                                 Image(systemName: "play.fill")
-                                Text("Play with VLC / Auto Engine")
+                                Text("Play Stream")
                             }
                             .font(GpFont.bold(14.5))
                             .foregroundColor(p.onAccent)
@@ -535,27 +619,19 @@ struct StreamsView: View {
                     .padding(16)
                     .gpCard()
 
-                    // Network Locations (SMB/FTP/SFTP/WebDAV)
+                    // Network Locations
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("Network Locations")
-                                .font(GpFont.bold(15.5))
-                                .foregroundColor(p.textPrimary)
+                            Text("Network Locations").font(GpFont.bold(15.5)).foregroundColor(p.textPrimary)
                             Spacer()
                             Button { showAddLocation = true } label: {
-                                Label("Add", systemImage: "plus")
-                                    .font(GpFont.semibold(13))
-                                    .foregroundColor(p.accent)
-                            }
-                            .buttonStyle(.plain)
+                                Label("Add", systemImage: "plus").font(GpFont.semibold(13)).foregroundColor(p.accent)
+                            }.buttonStyle(.plain)
                         }
                         if store.networkLocations.isEmpty {
-                            Text("Save SMB, FTP, SFTP, or WebDAV stream addresses for quick playback.")
-                                .font(GpFont.regular(12.5))
-                                .foregroundColor(p.textSecondary)
-                                .padding(14)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .gpCard()
+                            Text("Save SMB, FTP, SFTP, or WebDAV servers for one-tap playback.")
+                                .font(GpFont.regular(12.5)).foregroundColor(p.textSecondary)
+                                .padding(14).frame(maxWidth: .infinity, alignment: .leading).gpCard()
                         } else {
                             ForEach(store.networkLocations) { loc in
                                 Button {
@@ -573,10 +649,8 @@ struct StreamsView: View {
                                 } label: {
                                     HStack(spacing: 12) {
                                         Image(systemName: loc.proto.icon)
-                                            .font(.system(size: 18, weight: .semibold))
-                                            .foregroundColor(p.accent)
-                                            .frame(width: 38, height: 38)
-                                            .background(p.accent.opacity(0.14))
+                                            .font(.system(size: 18, weight: .semibold)).foregroundColor(p.accent)
+                                            .frame(width: 38, height: 38).background(p.accent.opacity(0.14))
                                             .clipShape(RoundedRectangle(cornerRadius: 10))
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(loc.name).font(GpFont.semibold(14)).foregroundColor(p.textPrimary)
@@ -585,8 +659,7 @@ struct StreamsView: View {
                                         Spacer()
                                         Image(systemName: "play.fill").font(.system(size: 13)).foregroundColor(p.accent)
                                     }
-                                    .padding(12)
-                                    .gpCard()
+                                    .padding(12).gpCard()
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
@@ -598,28 +671,23 @@ struct StreamsView: View {
                         }
                     }
 
-                    // Recent Streams
                     if !store.recentStreams.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Recent Streams")
-                                .font(GpFont.bold(15.5))
-                                .foregroundColor(p.textPrimary)
+                            Text("Recent Streams").font(GpFont.bold(15.5)).foregroundColor(p.textPrimary)
                             ForEach(store.recentStreams) { s in
-                                Button {
-                                    store.openVideo(s.toMediaItem(), queue: [s.toMediaItem()])
-                                } label: {
+                                Button { store.openVideo(s.toMediaItem(), queue: [s.toMediaItem()]) } label: {
                                     HStack(spacing: 12) {
-                                        Image(systemName: "play.circle.fill")
-                                            .font(.system(size: 24))
-                                            .foregroundColor(p.accent)
+                                        Image(systemName: "play.circle.fill").font(.system(size: 24)).foregroundColor(p.accent)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(s.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary).lineLimit(1)
                                             Text(s.urlString).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
                                         }
                                         Spacer()
+                                        if let b = s.drmInfo?.scheme.badge {
+                                            BadgePill(text: b, color: p.success, textColor: .black)
+                                        }
                                     }
-                                    .padding(12)
-                                    .gpCard()
+                                    .padding(12).gpCard()
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -634,14 +702,10 @@ struct StreamsView: View {
             .navigationTitle("Streams")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showSearch = true } label: {
-                        Image(systemName: "magnifyingglass").foregroundColor(p.textPrimary)
-                    }
+                    Button { showSearch = true } label: { Image(systemName: "magnifyingglass").foregroundColor(p.textPrimary) }
                 }
             }
-            .sheet(isPresented: $showAddLocation) {
-                AddNetworkLocationSheet { loc in store.addNetworkLocation(loc) }
-            }
+            .sheet(isPresented: $showAddLocation) { AddNetworkLocationSheet { store.addNetworkLocation($0) } }
             .sheet(isPresented: $showSearch) { ScopedSearchView(initialScope: .streams) }
         }
     }
@@ -653,21 +717,23 @@ struct StreamsView: View {
         if !userAgent.trimmingCharacters(in: .whitespaces).isEmpty { hdrs["User-Agent"] = userAgent.trimmingCharacters(in: .whitespaces) }
         if !referer.trimmingCharacters(in: .whitespaces).isEmpty { hdrs["Referer"] = referer.trimmingCharacters(in: .whitespaces) }
         var drm: DrmInfo? = nil
-        let ck = clearKeyInput.trimmingCharacters(in: .whitespaces)
+        let ck = clearKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if !ck.isEmpty {
-            let parts = ck.components(separatedBy: ":")
-            drm = DrmInfo(scheme: .clearkey, licenseUrlOrKey: ck, keyIdHex: parts.first ?? "", keyHex: parts.count > 1 ? parts[1] : "")
+            var info = DrmInfo(scheme: .clearkey, licenseUrlOrKey: ck)
+            M3uParser.populateClearKeyFields(&info, raw: ck)
+            drm = info
         }
         let title = streamTitle.trimmingCharacters(in: .whitespaces).isEmpty
             ? (URL(string: parsed.urlString)?.lastPathComponent ?? "Stream")
             : streamTitle.trimmingCharacters(in: .whitespaces)
         store.addRecentStream(title: title, urlString: parsed.urlString, headers: hdrs, drmInfo: drm)
+        let lower = parsed.urlString.lowercased()
         let item = MediaItemModel(
             id: "direct_\(abs(parsed.urlString.hashValue))",
             title: title,
             uriString: parsed.urlString,
             isVideo: true,
-            isLive: parsed.urlString.lowercased().contains(".m3u8") || parsed.urlString.lowercased().hasPrefix("rtsp") || parsed.urlString.lowercased().hasPrefix("rtmp"),
+            isLive: lower.contains(".m3u8") || lower.contains(".mpd") || lower.hasPrefix("rtsp") || lower.hasPrefix("rtmp"),
             isRemote: true,
             folderName: "Streams",
             codecLabel: drm?.scheme.badge ?? "",
@@ -698,17 +764,10 @@ struct AddNetworkLocationSheet: View {
                     ForEach(NetworkProtocol.allCases) { pr in Text(pr.label).tag(pr) }
                 }
                 TextField("Display Name (e.g. Home NAS)", text: $name)
-                TextField("Host / IP (e.g. 192.168.1.20)", text: $host)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                TextField("Port (default \(proto.defaultPort))", text: $port)
-                    .keyboardType(.numberPad)
-                TextField("Path (e.g. /Movies/film.mkv)", text: $path)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                TextField("Username (optional)", text: $username)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
+                TextField("Host / IP (e.g. 192.168.1.20)", text: $host).autocorrectionDisabled().textInputAutocapitalization(.never)
+                TextField("Port (default \(proto.defaultPort))", text: $port).keyboardType(.numberPad)
+                TextField("Path (e.g. /Movies/film.mkv)", text: $path).autocorrectionDisabled().textInputAutocapitalization(.never)
+                TextField("Username (optional)", text: $username).autocorrectionDisabled().textInputAutocapitalization(.never)
                 SecureField("Password (optional)", text: $password)
             }
             .navigationTitle("Add Network Location")

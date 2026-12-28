@@ -265,15 +265,9 @@ struct MusicView: View {
 
     private func playAudio(_ item: MediaItemModel, queue: [MediaItemModel]) {
         store.lastPlayedMedia = item
-        Task {
-            guard let url = await store.resolvePlayableURL(for: item) else {
-                store.showToast("Unable to open audio file.")
-                return
-            }
-            engine.applySettings(store: store)
-            engine.load(item: item, queue: queue, resolvedURL: url, preferredMode: store.engineMode)
-            store.isShowingNowPlaying = true
-        }
+        engine.applySettings(store: store)
+        engine.loadItem(item: item, queue: queue, store: store)
+        store.isShowingNowPlaying = true
     }
 }
 
@@ -329,7 +323,7 @@ struct NowPlayingView: View {
                             .foregroundColor(p.textPrimary)
                             .lineLimit(2)
                             .multilineTextAlignment(.center)
-                        Text(item.artist.isEmpty ? engine.activeBackend.rawValue : "\(item.artist) · \(item.album)")
+                        Text(item.artist.isEmpty ? "Global Player" : "\(item.artist) · \(item.album)")
                             .font(GpFont.medium(13.5))
                             .foregroundColor(p.textSecondary)
                             .lineLimit(1)
@@ -391,8 +385,8 @@ struct NowPlayingView: View {
                 }
 
                 HStack(spacing: 12) {
-                    GpPillChip(title: engine.activeBackend == .vlc ? "VLC · EQ" : "AVPlayer", icon: "cpu") {
-                        engine.switchBackend(to: engine.activeBackend == .vlc ? .avplayer : .vlc, store: store)
+                    GpPillChip(title: "Equalizer", icon: "slider.vertical.3") {
+                        showEq = true
                     }
                     GpPillChip(title: "Lyrics .lrc", icon: "quote.bubble") {
                         showLyricsPicker = true

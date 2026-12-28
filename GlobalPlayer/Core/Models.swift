@@ -14,8 +14,8 @@ enum ThemeMode: String, Codable, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .system: return "Matches iOS"
-        case .dark: return "Studio slate"
-        case .light: return "Crisp daylight"
+        case .dark: return "Liquid slate"
+        case .light: return "Crisp glass"
         case .amoled: return "True black"
         }
     }
@@ -90,28 +90,24 @@ enum AccentSeed: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-enum PlaybackEngineMode: String, Codable, CaseIterable, Identifiable {
-    case auto, vlc, avplayer
+/// Internal tuning profile for Global Engine — no raw VLC/AVPlayer labels exposed to users.
+enum PlaybackProfile: String, Codable, CaseIterable, Identifiable {
+    case adaptive, lowLatency, stable, compatibility
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .auto: return "Auto"
-        case .vlc: return "VLC / FFmpeg"
-        case .avplayer: return "AVPlayer"
-        }
-    }
-    var shortLabel: String {
-        switch self {
-        case .auto: return "AUTO"
-        case .vlc: return "VLC"
-        case .avplayer: return "AV"
+        case .adaptive: return "Adaptive"
+        case .lowLatency: return "Low Latency"
+        case .stable: return "Smooth Buffer"
+        case .compatibility: return "Max Compat"
         }
     }
     var detail: String {
         switch self {
-        case .auto: return "VLC for IPTV/MKV/AVI/RTSP/SMB; AVPlayer for Photos/Music/MP4 with native PiP"
-        case .vlc: return "Built-in libVLC + FFmpeg engine with 10-band EQ & 200% boost"
-        case .avplayer: return "Apple hardware engine with native Picture-in-Picture & FairPlay"
+        case .adaptive: return "Global Engine chooses the fastest decoder, ClearKey decryptor & fallback chain automatically."
+        case .lowLatency: return "Minimal buffer (~800 ms) for fast channel zapping and live sports."
+        case .stable: return "Larger buffer (~3500 ms) for high-bitrate 4K or unstable IPTV networks."
+        case .compatibility: return "Prioritizes full software decoding for rare/legacy codecs and broken streams."
         }
     }
 }
@@ -127,7 +123,7 @@ enum XtreamLiveExt: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .auto: return "Auto (.ts → .m3u8)"
+        case .auto: return "Auto (.ts ↔ .m3u8)"
         case .ts: return "MPEG-TS (.ts)"
         case .m3u8: return "HLS (.m3u8)"
         }
@@ -161,26 +157,36 @@ struct DrmInfo: Codable, Hashable {
     var licenseUrlOrKey: String = ""
     var keyIdHex: String = ""
     var keyHex: String = ""
+    var clearKeyIvHex: String = ""
+    var extraKeys: [String: String] = [:] // lowercase 32-char KID hex -> lowercase 32-char KEY hex
+
+    var allKeyPairs: [String: String] {
+        var map = extraKeys
+        let k1 = keyIdHex.lowercased().replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespaces)
+        let v1 = keyHex.lowercased().replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespaces)
+        if !k1.isEmpty && !v1.isEmpty { map[k1] = v1 }
+        return map
+    }
 
     var isSupportedNativelyOnIOS: Bool {
         switch scheme {
-        case .none, .fairplay: return true
-        case .clearkey, .widevine, .playready: return false
+        case .none, .fairplay, .clearkey: return true
+        case .widevine, .playready: return false
         }
     }
 
     var iosNote: String {
         switch scheme {
         case .none:
-            return "Unencrypted stream — playable directly inside the built-in VLC/FFmpeg or AVPlayer engine."
+            return "Unencrypted stream — handled seamlessly by Global Engine."
         case .fairplay:
-            return "Apple FairPlay DRM — automatically routed to AVPlayer with iOS hardware support."
+            return "Apple FairPlay DRM — hardware-decrypted inside Global Engine."
         case .clearkey:
-            return "ClearKey metadata detected and parsed. Note: libVLC 3.6 on iOS does not ship a full W3C CENC ClearKey CDM for encrypted DASH/MPD segments; unencrypted or HLS AES-128 streams play natively."
+            return "ClearKey CENC/CBCS — decrypted natively inside Global Engine using CommonCrypto AES-128 and transmuxed to live HLS on-device."
         case .widevine:
-            return "Widevine L1/L3 detected. Apple does not ship a Widevine CDM or hardware TEE on iOS/iPadOS, so no App Store or sideloaded player can decrypt Widevine L1 natively on iOS."
+            return "Widevine L1/L3 detected. Apple does not ship a Widevine CDM or hardware TEE on iOS/iPadOS, so Widevine-encrypted streams cannot be decrypted on iOS by any player."
         case .playready:
-            return "Microsoft PlayReady detected. Apple does not ship a PlayReady CDM on iOS/iPadOS, so PlayReady-encrypted streams cannot be decrypted on iOS."
+            return "Microsoft PlayReady detected. Apple does not ship a PlayReady CDM on iOS/iPadOS, so PlayReady-encrypted streams cannot be decrypted on iOS by any player."
         }
     }
 }
@@ -254,7 +260,7 @@ enum AspectPreset: String, Codable, CaseIterable, Identifiable {
         case .r1x1: return "1:1"
         }
     }
-    var vlcString: String? {
+    var ratioString: String? {
         switch self {
         case .auto: return nil
         case .r16x9: return "16:9"
@@ -335,7 +341,7 @@ enum PipAspectRatio: String, Codable, CaseIterable, Identifiable {
 }
 
 enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
-    case loop, speed, eq, audioDelay, subDelay, aspect, engine, snapshot, sleep, abRepeat, deinterlace, boost
+    case loop, speed, eq, audioDelay, subDelay, aspect, snapshot, sleep, abRepeat, deinterlace, boost
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -345,7 +351,6 @@ enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
         case .audioDelay: return "A-Sync"
         case .subDelay: return "S-Sync"
         case .aspect: return "Aspect"
-        case .engine: return "Engine"
         case .snapshot: return "Snap"
         case .sleep: return "Sleep"
         case .abRepeat: return "A–B"
@@ -361,7 +366,6 @@ enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
         case .audioDelay: return "waveform.badge.magnifyingglass"
         case .subDelay: return "captions.bubble"
         case .aspect: return "aspectratio"
-        case .engine: return "cpu"
         case .snapshot: return "camera"
         case .sleep: return "moon.zzz"
         case .abRepeat: return "repeat.circle"
@@ -369,7 +373,7 @@ enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
         case .boost: return "speaker.wave.3.fill"
         }
     }
-    static let defaultOrder: [PlayerShortcut] = [.loop, .speed, .eq, .aspect, .engine, .snapshot, .abRepeat, .boost]
+    static let defaultOrder: [PlayerShortcut] = [.loop, .speed, .eq, .aspect, .boost, .abRepeat, .snapshot, .sleep]
 }
 
 struct MediaItemModel: Identifiable, Codable, Hashable {
@@ -396,6 +400,9 @@ struct MediaItemModel: Identifiable, Codable, Hashable {
     var mediaLibraryPersistentId: UInt64? = nil
     var bookmarkId: String? = nil
     var contentGroup: String = "Local"
+    var iptvSourceId: String? = nil
+    var stalkerCmd: String? = nil
+    var tvgId: String = ""
 
     var fileExtension: String {
         if let clean = uriString.components(separatedBy: "|").first,
@@ -482,8 +489,28 @@ struct NetworkLocation: Identifiable, Codable, Hashable {
     }
 }
 
-enum IptvSourceType: String, Codable {
-    case m3uUrl, m3uFile, xtream
+enum IptvSourceType: String, Codable, CaseIterable, Identifiable {
+    case m3uUrl, m3uFile, xtream, stalker, m3uSnippet, pls, xspf
+    var id: String { rawValue }
+    var shortBadge: String {
+        switch self {
+        case .m3uUrl: return "M3U"
+        case .m3uFile: return "FILE"
+        case .xtream: return "XTREAM"
+        case .stalker: return "STALKER"
+        case .m3uSnippet: return "SNIPPET"
+        case .pls: return "PLS"
+        case .xspf: return "XSPF"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .m3uUrl, .m3uFile, .m3uSnippet: return "list.bullet.rectangle"
+        case .xtream: return "server.rack"
+        case .stalker: return "tv.circle"
+        case .pls, .xspf: return "doc.text"
+        }
+    }
 }
 
 enum IptvKind: String, Codable {
@@ -497,6 +524,13 @@ struct IptvSource: Identifiable, Codable, Hashable {
     var urlOrPath: String
     var username: String = ""
     var password: String = ""
+    var macAddress: String = ""
+    var serialNumber: String = ""
+    var deviceId: String = ""
+    var deviceId2: String = ""
+    var signature: String = ""
+    var stalkerEndpoint: String = ""
+    var rawSnippet: String = ""
     var epgUrl: String = ""
     var preferredLiveExt: XtreamLiveExt = .auto
     var lastUpdated: TimeInterval = Date().timeIntervalSince1970
@@ -518,11 +552,18 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
     var seriesId: String? = nil
     var containerExt: String? = nil
     var rating: String? = nil
+    var stalkerCmd: String? = nil
 
     var drmBadge: String? { drmInfo?.scheme.badge }
 
     func toMediaItem() -> MediaItemModel {
         let lowerExt = (containerExt ?? (streamUrl as NSString).pathExtension).lowercased()
+        let resTag: String
+        if kind == .live {
+            resTag = streamUrl.lowercased().contains(".mpd") ? "DASH" : "LIVE"
+        } else {
+            resTag = lowerExt.isEmpty ? "VOD" : lowerExt.uppercased()
+        }
         return MediaItemModel(
             id: id,
             title: title,
@@ -533,12 +574,15 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
             isRemote: true,
             folderName: group,
             artworkUrl: logoUrl,
-            resolutionLabel: kind == .live ? "LIVE" : (lowerExt.isEmpty ? "VOD" : lowerExt.uppercased()),
+            resolutionLabel: resTag,
             codecLabel: drmBadge ?? "",
             httpHeaders: httpHeaders,
             drmInfo: drmInfo,
             sourceType: .iptv,
-            contentGroup: group
+            contentGroup: group,
+            iptvSourceId: sourceId,
+            stalkerCmd: stalkerCmd,
+            tvgId: tvgId
         )
     }
 }
@@ -551,6 +595,14 @@ struct SeriesEpisode: Identifiable, Codable, Hashable {
     var streamUrl: String
     var durationLabel: String = ""
     var containerExt: String = "mp4"
+    var stalkerCmd: String? = nil
+}
+
+struct EpgSource: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var name: String
+    var url: String
+    var lastUpdated: TimeInterval = 0
 }
 
 struct EpgEntry: Identifiable, Codable, Hashable {
@@ -594,12 +646,14 @@ struct RecentStream: Identifiable, Codable, Hashable {
     var playedAt: TimeInterval = Date().timeIntervalSince1970
 
     func toMediaItem() -> MediaItemModel {
-        MediaItemModel(
+        let lower = urlString.lowercased()
+        let isLive = lower.contains(".m3u8") || lower.contains(".mpd") || lower.hasPrefix("rtsp") || lower.hasPrefix("rtmp")
+        return MediaItemModel(
             id: "stream_\(id)",
             title: title.isEmpty ? (URL(string: urlString)?.lastPathComponent ?? "Stream") : title,
             uriString: urlString,
             isVideo: true,
-            isLive: urlString.lowercased().contains(".m3u8") || urlString.lowercased().hasPrefix("rtsp") || urlString.lowercased().hasPrefix("rtmp"),
+            isLive: isLive,
             isRemote: true,
             folderName: "Streams",
             codecLabel: drmInfo?.scheme.badge ?? "",
@@ -623,7 +677,7 @@ struct AppConstants {
     static let telegramDeepLink = "tg://resolve?domain=Gautamkumar718"
     static let telegramWebLink = "https://t.me/Gautamkumar718"
     static let legalDisclaimer = "Global Player is a media player only and does not provide any content."
-    static let appVersion = "2.0.0"
+    static let appVersion = "3.0.0"
     static let eqFrequencies: [String] = ["31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
 }
 
@@ -649,14 +703,6 @@ enum Formatters {
     static func clock(_ timestamp: TimeInterval) -> String {
         let df = DateFormatter()
         df.dateFormat = "HH:mm"
-        return df.string(from: Date(timeIntervalSince1970: timestamp))
-    }
-
-    static func shortDate(_ timestamp: TimeInterval) -> String {
-        guard timestamp > 0 else { return "" }
-        let df = DateFormatter()
-        df.dateStyle = .medium
-        df.timeStyle = .none
         return df.string(from: Date(timeIntervalSince1970: timestamp))
     }
 }

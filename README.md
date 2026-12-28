@@ -1,20 +1,18 @@
-# Global Player for iOS & iPadOS (v2.0.0)
+# Global Player for iOS & iPadOS (v3.0.0)
 
-Native SwiftUI media player for iPhone & iPad (`iOS 16.0+`), engineered with a **dual playback engine**:
+Native SwiftUI media player for iPhone & iPad (`iOS 16.0+`), powered by the unified **Global Engine** — zero manual decoder switches.
 
-- **Built-in VLCKit 3.6.6 (`libVLC` + `FFmpeg`)** — plays MKV, AVI, MPEG-TS (`.ts`), FLV, WMV, WebM, MOV, FLAC, Opus, OGG, AC3, E-AC3, DTS, WMA, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP, and IPTV playlists directly inside the app with real **10-band EQ**, **up to 200% volume boost**, custom HTTP headers (`User-Agent`, `Referer`, `Cookie`), proxy support, hardware decoding toggle, deinterlacing, audio/subtitle sync delay, and frame snapshots.
-- **Native Apple `AVPlayer` + `AVPictureInPictureController`** — plays Photo Library videos, Device Music Library songs, MP4/MOV/M4V, and FairPlay HLS with smooth hardware **Auto-PiP**.
-
-## Key Features
-- **Automatic Device Media Detection**: Photo Library videos (`PHAsset`), Device Music Library local songs (`MPMediaQuery`), persistent security-scoped Linked Folders (Files app / iCloud Drive), and sandbox `Documents/`.
-- **IPTV & Streams**: M3U/M3U8 & Xtream Codes with automatic `.ts` ↔ `.m3u8` live fallback, `#KODIPROP` & `#EXTVLCOPT` parsing, pipe-syntax header parsing (`url|User-Agent=...&Referer=...`), Series episodes, XMLTV EPG viewer, Favorites, and SMB/FTP/SFTP/WebDAV quick launcher.
-- **Pro Video Player**: Live `VLC` / `AVPlayer` engine switcher, pinned subtitles outside zoom/pan, unified swipe gestures (brightness / volume boost 200% / seek / pinch-zoom / long-press 2×), customizable shortcut pills, A–B repeat, loop modes, sleep timer, and Kids Lock.
-- **Tools**: Video & Audio Compressor (`AVAssetExportSession`), Private Vault (Face ID + SHA-256 PIN), 10-band VLC Equalizer, Scoped Search with prefix-free history, 14 Studio themes + Adaptive/Dark/Light/AMOLED with **Plus Jakarta Sans**.
+## What's New in v3.0.0
+- **On-Device ClearKey DASH (`.mpd`) Decryptor** (`DashClearKeyProxy.swift`): Pure-Swift local HTTP server (`Network.framework`) + ISO BMFF (`cenc` AES-128-CTR / `cbcs` AES-128-CBC) decryptor (`CommonCrypto`) transmuxing ClearKey & clear DASH streams straight to local HLS fMP4 inside the app! Supports Hex `KID:KEY`, `KID:KEY:IV`, Base64/Base64URL, W3C ClearKey JSON, and remote license URLs.
+- **Stalker / Ministra Portal (MAG250/254/270)** (`StalkerClient.swift`): Full MAC-address handshake, endpoint auto-probing, Live/VOD loading, and on-demand `create_link` stream token resolution.
+- **All IPTV Formats**: M3U/M3U8 (with quoted-comma-safe `#EXTINF` parser), Xtream Codes (`.ts` ↔ `.m3u8` auto-fallback), Stalker Portal (MAC), Raw Snippet Paste, `.pls`, `.xspf`, XMLTV EPG guide with live progress bars, and `SMB`/`FTP`/`SFTP`/`WebDAV`.
+- **Fixed Player Bugs**: Eliminated single-tap 2× speed bug (true 450ms delayed hold-to-2× that cancels on tap/drag) and eliminated stuck buffering spinner (time-tick clearing + stall debounce + `timeControlStatus`).
+- **Unified Global Engine**: Multi-step silent auto-recovery chain (primary → alternate container `.ts`↔`.m3u8` → secondary pipeline → alternate IPTV User-Agent) with zero raw VLC/AVPlayer buttons exposed.
 
 ## Honest iOS Platform Notes
-- **DRM (Widevine L1 / PlayReady)**: Apple does not provide Widevine L1 or PlayReady hardware CDMs/TEEs on iOS/iPadOS. FairPlay HLS is supported natively via `AVPlayer`. ClearKey metadata is parsed and displayed in Stream Diagnostics; libVLC 3.6 does not ship a full W3C CENC ClearKey CDM for encrypted DASH segments.
-- **PiP**: Native Apple Picture-in-Picture works in `AVPlayer` mode; `VLC/FFmpeg` playback supports continuous background audio and lock-screen controls.
-- **App Sandbox**: iOS requires explicit permission for Photos, Music Library, and external folders (linked once via Files app and auto-rescanned on launch).
+- **ClearKey & FairPlay:** Both supported natively on-device.
+- **Widevine L1 & PlayReady:** Apple does not ship Widevine L1 or PlayReady hardware CDMs/TEEs on iOS/iPadOS, so no iOS player can decrypt those.
+- **App Sandbox:** iOS requires explicit permission for Photos/Music Library and one-time folder linking in Files.
 
 ## Credits
 **Developed by Gautam Jangid .**

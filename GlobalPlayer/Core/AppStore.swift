@@ -5,14 +5,25 @@ import MediaPlayer
 import CryptoKit
 import AVFoundation
 
+private final class PermissiveSessionDelegate: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     // Theme & Appearance
     @Published var themeMode: ThemeMode { didSet { save() } }
     @Published var accentSeed: AccentSeed { didSet { save() } }
 
-    // Playback & Engine Settings
-    @Published var engineMode: PlaybackEngineMode { didSet { save() } }
+    // Global Engine Tuning (no raw VLC/AVPlayer labels exposed)
+    @Published var playbackProfile: PlaybackProfile { didSet { save() } }
     @Published var hwDecoding: Bool { didSet { save() } }
     @Published var deinterlaceMode: DeinterlaceMode { didSet { save() } }
     @Published var networkCachingMs: Int { didSet { save() } }
@@ -32,8 +43,8 @@ final class AppStore: ObservableObject {
     @Published var pinSubtitlesOutsideZoom: Bool { didSet { save() } }
     @Published var subtitleFontSize: Double { didSet { save() } }
     @Published var subtitleBgOpacity: Double { didSet { save() } }
-    @Published var vlcEqBands: [Float] { didSet { save() } } // 10 bands: -20..+20 dB
-    @Published var vlcPreampDb: Float { didSet { save() } } // -20..+20 dB
+    @Published var eqBands: [Float] { didSet { save() } }
+    @Published var eqPreampDb: Float { didSet { save() } }
     @Published var eqPresetName: String { didSet { save() } }
     @Published var shortcutOrder: [PlayerShortcut] { didSet { save() } }
 
@@ -49,10 +60,11 @@ final class AppStore: ObservableObject {
     @Published var videoLayoutMode: LayoutMode { didSet { save() } }
     @Published var videoSortField: SortField { didSet { save() } }
     @Published var videoSortAscending: Bool { didSet { save() } }
+    @Published var iptvLayoutMode: LayoutMode { didSet { save() } }
     @Published var autoScanPhotos: Bool { didSet { save() } }
     @Published var autoScanMusicLibrary: Bool { didSet { save() } }
 
-    // Library Data (live scanned)
+    // Library Data
     @Published var videos: [MediaItemModel] = []
     @Published var musicTracks: [MediaItemModel] = []
     @Published var vaultItems: [MediaItemModel] = []
@@ -67,6 +79,7 @@ final class AppStore: ObservableObject {
     @Published var activeIptvSourceId: String? = nil { didSet { save() } }
     @Published var iptvItems: [PlaylistItem] = []
     @Published var iptvFavorites: Set<String> = [] { didSet { save() } }
+    @Published var epgSources: [EpgSource] = [] { didSet { save() } }
     @Published var epgEntries: [EpgEntry] = []
     @Published var recentStreams: [RecentStream] = [] { didSet { save() } }
     @Published var watchPositions: [String: WatchPosition] = [:] { didSet { save() } }
@@ -85,9 +98,11 @@ final class AppStore: ObservableObject {
     @Published var isShowingNowPlaying: Bool = false
     @Published var toastMessage: String? = nil
 
-    private let defaultsKey = "gp_ios_v2_state"
+    private let defaultsKey = "gp_ios_v3_state"
+    private let legacyKey = "gp_ios_v2_state"
     private var isBootstrapping = true
     private var activeSecurityURLs: [String: URL] = [:]
+    private let tlsDelegate = PermissiveSessionDelegate()
 
     static let videoExtensions: Set<String> = [
         "mp4", "mov", "m4v", "mkv", "avi", "flv", "wmv", "webm", "ts", "mts", "m2ts",
@@ -101,7 +116,7 @@ final class AppStore: ObservableObject {
     struct PersistedState: Codable {
         var themeMode: ThemeMode = .dark
         var accentSeed: AccentSeed = .crimson
-        var engineMode: PlaybackEngineMode = .auto
+        var playbackProfile: PlaybackProfile = .adaptive
         var hwDecoding: Bool = true
         var deinterlaceMode: DeinterlaceMode = .auto
         var networkCachingMs: Int = 1500
@@ -121,8 +136,8 @@ final class AppStore: ObservableObject {
         var pinSubtitlesOutsideZoom: Bool = true
         var subtitleFontSize: Double = 18
         var subtitleBgOpacity: Double = 0.55
-        var vlcEqBands: [Float] = Array(repeating: 0, count: 10)
-        var vlcPreampDb: Float = 0
+        var eqBands: [Float] = Array(repeating: 0, count: 10)
+        var eqPreampDb: Float = 0
         var eqPresetName: String = "Flat"
         var shortcutOrder: [PlayerShortcut] = PlayerShortcut.defaultOrder
         var proxyType: ProxyType = .off
@@ -134,6 +149,7 @@ final class AppStore: ObservableObject {
         var videoLayoutMode: LayoutMode = .list
         var videoSortField: SortField = .dateAdded
         var videoSortAscending: Bool = false
+        var iptvLayoutMode: LayoutMode = .list
         var autoScanPhotos: Bool = true
         var autoScanMusicLibrary: Bool = true
         var linkedFolders: [LinkedFolderBookmark] = []
@@ -141,6 +157,7 @@ final class AppStore: ObservableObject {
         var iptvSources: [IptvSource] = []
         var activeIptvSourceId: String? = nil
         var iptvFavorites: [String] = []
+        var epgSources: [EpgSource] = []
         var recentStreams: [RecentStream] = []
         var watchPositions: [String: WatchPosition] = [:]
         var lastPlayedMedia: MediaItemModel? = nil
@@ -154,10 +171,13 @@ final class AppStore: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
            let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) {
             s = decoded
+        } else if let legacy = UserDefaults.standard.data(forKey: legacyKey),
+                  let decoded = try? JSONDecoder().decode(PersistedState.self, from: legacy) {
+            s = decoded
         }
         self.themeMode = s.themeMode
         self.accentSeed = s.accentSeed
-        self.engineMode = s.engineMode
+        self.playbackProfile = s.playbackProfile
         self.hwDecoding = s.hwDecoding
         self.deinterlaceMode = s.deinterlaceMode
         self.networkCachingMs = s.networkCachingMs
@@ -177,8 +197,8 @@ final class AppStore: ObservableObject {
         self.pinSubtitlesOutsideZoom = s.pinSubtitlesOutsideZoom
         self.subtitleFontSize = s.subtitleFontSize
         self.subtitleBgOpacity = s.subtitleBgOpacity
-        self.vlcEqBands = s.vlcEqBands.count == 10 ? s.vlcEqBands : Array(repeating: 0, count: 10)
-        self.vlcPreampDb = s.vlcPreampDb
+        self.eqBands = s.eqBands.count == 10 ? s.eqBands : Array(repeating: 0, count: 10)
+        self.eqPreampDb = s.eqPreampDb
         self.eqPresetName = s.eqPresetName
         self.shortcutOrder = s.shortcutOrder.isEmpty ? PlayerShortcut.defaultOrder : s.shortcutOrder
         self.proxyType = s.proxyType
@@ -190,6 +210,7 @@ final class AppStore: ObservableObject {
         self.videoLayoutMode = s.videoLayoutMode
         self.videoSortField = s.videoSortField
         self.videoSortAscending = s.videoSortAscending
+        self.iptvLayoutMode = s.iptvLayoutMode
         self.autoScanPhotos = s.autoScanPhotos
         self.autoScanMusicLibrary = s.autoScanMusicLibrary
         self.linkedFolders = s.linkedFolders
@@ -197,6 +218,7 @@ final class AppStore: ObservableObject {
         self.iptvSources = s.iptvSources
         self.activeIptvSourceId = s.activeIptvSourceId
         self.iptvFavorites = Set(s.iptvFavorites)
+        self.epgSources = s.epgSources
         self.recentStreams = s.recentStreams
         self.watchPositions = s.watchPositions
         self.lastPlayedMedia = s.lastPlayedMedia
@@ -221,7 +243,7 @@ final class AppStore: ObservableObject {
         let state = PersistedState(
             themeMode: themeMode,
             accentSeed: accentSeed,
-            engineMode: engineMode,
+            playbackProfile: playbackProfile,
             hwDecoding: hwDecoding,
             deinterlaceMode: deinterlaceMode,
             networkCachingMs: networkCachingMs,
@@ -241,8 +263,8 @@ final class AppStore: ObservableObject {
             pinSubtitlesOutsideZoom: pinSubtitlesOutsideZoom,
             subtitleFontSize: subtitleFontSize,
             subtitleBgOpacity: subtitleBgOpacity,
-            vlcEqBands: vlcEqBands,
-            vlcPreampDb: vlcPreampDb,
+            eqBands: eqBands,
+            eqPreampDb: eqPreampDb,
             eqPresetName: eqPresetName,
             shortcutOrder: shortcutOrder,
             proxyType: proxyType,
@@ -254,6 +276,7 @@ final class AppStore: ObservableObject {
             videoLayoutMode: videoLayoutMode,
             videoSortField: videoSortField,
             videoSortAscending: videoSortAscending,
+            iptvLayoutMode: iptvLayoutMode,
             autoScanPhotos: autoScanPhotos,
             autoScanMusicLibrary: autoScanMusicLibrary,
             linkedFolders: linkedFolders,
@@ -261,6 +284,7 @@ final class AppStore: ObservableObject {
             iptvSources: iptvSources,
             activeIptvSourceId: activeIptvSourceId,
             iptvFavorites: Array(iptvFavorites),
+            epgSources: epgSources,
             recentStreams: recentStreams,
             watchPositions: watchPositions,
             lastPlayedMedia: lastPlayedMedia,
@@ -273,7 +297,6 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - Toast
     func showToast(_ message: String) {
         toastMessage = message
         Task {
@@ -289,12 +312,12 @@ final class AppStore: ObservableObject {
     var videosDir: URL { documentsURL.appendingPathComponent("Videos", isDirectory: true) }
     var musicDir: URL { documentsURL.appendingPathComponent("Music", isDirectory: true) }
     var vaultDir: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent(".vault", isDirectory: true)
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent(".vault", isDirectory: true)
     }
     var iptvCacheDir: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("IptvCache", isDirectory: true)
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("IptvCache", isDirectory: true)
     }
 
     private func ensureSandboxDirectories() {
@@ -357,7 +380,6 @@ final class AppStore: ObservableObject {
                 }
             }
         }
-        // Replace old active scopes safely after retaining any reused ones
         for (id, oldUrl) in activeSecurityURLs where newActiveSecurity[id] == nil {
             oldUrl.stopAccessingSecurityScopedResource()
         }
@@ -369,50 +391,34 @@ final class AppStore: ObservableObject {
             var foundVault: [MediaItemModel] = []
             var seenKeys = Set<String>()
 
-            // 1. Sandbox Documents root + Videos + Music
-            let sandboxRoots: [(URL, String)] = [(vDir, "Videos"), (mDir, "Music"), (docURL, "Documents")]
-            for (root, label) in sandboxRoots {
-                let scanned = Self.scanDirectory(root, defaultFolder: label, sourceType: .sandbox, bookmarkId: nil)
-                for item in scanned {
+            for (root, label) in [(vDir, "Videos"), (mDir, "Music"), (docURL, "Documents")] {
+                for item in Self.scanDirectory(root, defaultFolder: label, sourceType: .sandbox, bookmarkId: nil) {
                     if seenKeys.insert(item.uriString).inserted {
                         if item.isVideo { foundVideos.append(item) } else { foundAudio.append(item) }
                     }
                 }
             }
 
-            // 2. Security-scoped linked folders (Files app / iCloud Drive / On My iPhone)
             for (bm, url) in folderURLs {
-                let scanned = Self.scanDirectory(url, defaultFolder: bm.name, sourceType: .linkedFolder, bookmarkId: bm.id)
-                for item in scanned {
+                for item in Self.scanDirectory(url, defaultFolder: bm.name, sourceType: .linkedFolder, bookmarkId: bm.id) {
                     if seenKeys.insert(item.uriString).inserted {
                         if item.isVideo { foundVideos.append(item) } else { foundAudio.append(item) }
                     }
                 }
             }
 
-            // 3. Vault directory
             foundVault = Self.scanDirectory(vtDir, defaultFolder: "Vault", sourceType: .vault, bookmarkId: nil)
 
-            // 4. Photo Library videos (automatic!)
             if scanPhotos {
                 let opts = PHFetchOptions()
                 opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-                let assets = PHAsset.fetchAssets(with: .video, options: opts)
-                assets.enumerateObjects { asset, _, _ in
+                PHAsset.fetchAssets(with: .video, options: opts).enumerateObjects { asset, _, _ in
                     let resources = PHAssetResource.assetResources(for: asset)
                     let filename = resources.first?.originalFilename ?? "Video_\(asset.localIdentifier.prefix(6)).mov"
                     let title = (filename as NSString).deletingPathExtension
                     var bytes: Int64 = 0
-                    if let res = resources.first,
-                       let sz = res.value(forKey: "fileSize") as? CLong {
-                        bytes = Int64(sz)
-                    }
-                    let resLabel: String
-                    if asset.pixelWidth >= 3840 || asset.pixelHeight >= 2160 { resLabel = "4K" }
-                    else if asset.pixelWidth >= 1920 || asset.pixelHeight >= 1080 { resLabel = "1080p" }
-                    else if asset.pixelWidth >= 1280 || asset.pixelHeight >= 720 { resLabel = "720p" }
-                    else { resLabel = "\(asset.pixelHeight)p" }
-
+                    if let res = resources.first, let sz = res.value(forKey: "fileSize") as? CLong { bytes = Int64(sz) }
+                    let resLabel = (asset.pixelWidth >= 3840 || asset.pixelHeight >= 2160) ? "4K" : ((asset.pixelWidth >= 1920 || asset.pixelHeight >= 1080) ? "1080p" : ((asset.pixelWidth >= 1280 || asset.pixelHeight >= 720) ? "720p" : "\(asset.pixelHeight)p"))
                     let ext = (filename as NSString).pathExtension.uppercased()
                     let item = MediaItemModel(
                         id: "ph_\(asset.localIdentifier)",
@@ -428,21 +434,15 @@ final class AppStore: ObservableObject {
                         sourceType: .photos,
                         phAssetLocalId: asset.localIdentifier
                     )
-                    if seenKeys.insert(item.id).inserted {
-                        foundVideos.append(item)
-                    }
+                    if seenKeys.insert(item.id).inserted { foundVideos.append(item) }
                 }
             }
 
-            // 5. Device Music / Media Library (automatic!)
             if scanMusic {
-                let query = MPMediaQuery.songs()
-                if let items = query.items {
+                if let items = MPMediaQuery.songs().items {
                     for m in items {
-                        guard let assetUrl = m.assetURL else { continue } // skip DRM cloud-only items
+                        guard let assetUrl = m.assetURL else { continue }
                         let title = m.title ?? assetUrl.deletingPathExtension().lastPathComponent
-                        let artist = m.artist ?? "Unknown Artist"
-                        let album = m.albumTitle ?? "Unknown Album"
                         let item = MediaItemModel(
                             id: "mp_\(m.persistentID)",
                             title: title,
@@ -451,16 +451,14 @@ final class AppStore: ObservableObject {
                             durationMs: Int64(m.playbackDuration * 1000),
                             sizeBytes: 0,
                             dateAdded: m.dateAdded.timeIntervalSince1970,
-                            folderName: album,
-                            artist: artist,
-                            album: album,
+                            folderName: m.albumTitle ?? "Unknown Album",
+                            artist: m.artist ?? "Unknown Artist",
+                            album: m.albumTitle ?? "Unknown Album",
                             codecLabel: "LOCAL",
                             sourceType: .musicLibrary,
                             mediaLibraryPersistentId: m.persistentID
                         )
-                        if seenKeys.insert(item.id).inserted {
-                            foundAudio.append(item)
-                        }
+                        if seenKeys.insert(item.id).inserted { foundAudio.append(item) }
                     }
                 }
             }
@@ -474,20 +472,10 @@ final class AppStore: ObservableObject {
         isScanningMedia = false
     }
 
-    nonisolated private static func scanDirectory(
-        _ root: URL,
-        defaultFolder: String,
-        sourceType: MediaSourceType,
-        bookmarkId: String?
-    ) -> [MediaItemModel] {
+    nonisolated private static func scanDirectory(_ root: URL, defaultFolder: String, sourceType: MediaSourceType, bookmarkId: String?) -> [MediaItemModel] {
         let fm = FileManager.default
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .nameKey]
-        guard let enumerator = fm.enumerator(
-            at: root,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-
+        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return [] }
         var items: [MediaItemModel] = []
         for case let fileURL as URL in enumerator {
             let ext = fileURL.pathExtension.lowercased()
@@ -498,28 +486,23 @@ final class AppStore: ObservableObject {
             guard vals?.isRegularFile == true else { continue }
             let parentName = fileURL.deletingLastPathComponent().lastPathComponent
             let folder = (fileURL.deletingLastPathComponent().path == root.path) ? defaultFolder : parentName
-            let title = fileURL.deletingPathExtension().lastPathComponent
-            let id = "\(sourceType.rawValue)_\(fileURL.path.hashValue)_\(abs(fileURL.lastPathComponent.hashValue))"
-            items.append(
-                MediaItemModel(
-                    id: id,
-                    title: title,
-                    uriString: fileURL.absoluteString,
-                    isVideo: isVid,
-                    durationMs: 0,
-                    sizeBytes: Int64(vals?.fileSize ?? 0),
-                    dateAdded: vals?.contentModificationDate?.timeIntervalSince1970 ?? 0,
-                    folderName: folder,
-                    codecLabel: ext.uppercased(),
-                    sourceType: sourceType,
-                    bookmarkId: bookmarkId
-                )
-            )
+            items.append(MediaItemModel(
+                id: "\(sourceType.rawValue)_\(fileURL.path.hashValue)_\(abs(fileURL.lastPathComponent.hashValue))",
+                title: fileURL.deletingPathExtension().lastPathComponent,
+                uriString: fileURL.absoluteString,
+                isVideo: isVid,
+                sizeBytes: Int64(vals?.fileSize ?? 0),
+                dateAdded: vals?.contentModificationDate?.timeIntervalSince1970 ?? 0,
+                folderName: folder,
+                codecLabel: ext.uppercased(),
+                sourceType: sourceType,
+                bookmarkId: bookmarkId
+            ))
         }
         return items
     }
 
-    // MARK: - Linked Folders (Security-Scoped Bookmarks)
+    // MARK: - Linked Folders
     func addLinkedFolder(url: URL) {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
@@ -531,7 +514,7 @@ final class AppStore: ObservableObject {
         if !linkedFolders.contains(where: { $0.name == name }) {
             linkedFolders.append(LinkedFolderBookmark(name: name, bookmarkData: data))
         }
-        showToast("Linked folder \"\(name)\"")
+        showToast("Linked \"\(name)\"")
         Task { await scanAllMediaSources() }
     }
 
@@ -543,7 +526,7 @@ final class AppStore: ObservableObject {
         Task { await scanAllMediaSources() }
     }
 
-    // MARK: - Import Files
+    // MARK: - Import / Delete
     func importMediaFiles(urls: [URL], intoVault: Bool = false) {
         let fm = FileManager.default
         var imported = 0
@@ -551,18 +534,9 @@ final class AppStore: ObservableObject {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let ext = url.pathExtension.lowercased()
-            let destDir: URL
-            if intoVault {
-                destDir = vaultDir
-            } else if Self.audioExtensions.contains(ext) {
-                destDir = musicDir
-            } else {
-                destDir = videosDir
-            }
+            let destDir = intoVault ? vaultDir : (Self.audioExtensions.contains(ext) ? musicDir : videosDir)
             let target = uniqueDestination(dir: destDir, filename: url.lastPathComponent)
-            if (try? fm.copyItem(at: url, to: target)) != nil {
-                imported += 1
-            }
+            if (try? fm.copyItem(at: url, to: target)) != nil { imported += 1 }
         }
         if imported > 0 {
             showToast(intoVault ? "Locked \(imported) file(s) in Vault" : "Imported \(imported) file(s)")
@@ -577,8 +551,7 @@ final class AppStore: ObservableObject {
         let base = (filename as NSString).deletingPathExtension
         let ext = (filename as NSString).pathExtension
         while fm.fileExists(atPath: target.path) {
-            let name = ext.isEmpty ? "\(base)_\(counter)" : "\(base)_\(counter).\(ext)"
-            target = dir.appendingPathComponent(name)
+            target = dir.appendingPathComponent(ext.isEmpty ? "\(base)_\(counter)" : "\(base)_\(counter).\(ext)")
             counter += 1
         }
         return target
@@ -591,28 +564,33 @@ final class AppStore: ObservableObject {
         Task { await scanAllMediaSources() }
     }
 
-    // MARK: - Resolve Playable URL (PHAsset / MPMedia / File / Stream)
+    // MARK: - Resolve Playable URL (PHAsset + Stalker create_link + File + Stream)
     func resolvePlayableURL(for item: MediaItemModel) async -> URL? {
+        // On-demand Stalker Portal token resolution!
+        if let cmd = item.stalkerCmd, !cmd.isEmpty,
+           let sid = item.iptvSourceId,
+           let src = iptvSources.first(where: { $0.id == sid }),
+           src.type == .stalker {
+            let kind: IptvKind = item.isLive ? .live : .movie
+            if let fresh = try? await StalkerClient.createLink(source: src, cmd: cmd, kind: kind, session: makeNetworkSession()) {
+                return fresh
+            }
+        }
         if let localId = item.phAssetLocalId {
             return await withCheckedContinuation { continuation in
                 let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [localId], options: nil)
-                guard let asset = fetch.firstObject else {
-                    continuation.resume(returning: nil)
-                    return
-                }
+                guard let asset = fetch.firstObject else { continuation.resume(returning: nil); return }
                 let opts = PHVideoRequestOptions()
                 opts.isNetworkAccessAllowed = true
                 opts.deliveryMode = .highQualityFormat
                 PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { avAsset, _, _ in
-                    if let urlAsset = avAsset as? AVURLAsset {
-                        continuation.resume(returning: urlAsset.url)
-                    } else {
-                        continuation.resume(returning: nil)
-                    }
+                    continuation.resume(returning: (avAsset as? AVURLAsset)?.url)
                 }
             }
         }
         if let url = URL(string: item.uriString) { return url }
+        if let encoded = item.uriString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let u = URL(string: encoded) { return u }
         return URL(fileURLWithPath: item.uriString)
     }
 
@@ -626,20 +604,16 @@ final class AppStore: ObservableObject {
 
     func recordPosition(id: String, positionMs: Int64, durationMs: Int64) {
         guard durationMs > 5000 else { return }
-        if positionMs >= durationMs - 3000 {
-            watchPositions.removeValue(forKey: id)
-        } else {
-            watchPositions[id] = WatchPosition(positionMs: positionMs, durationMs: durationMs, updatedAt: Date().timeIntervalSince1970)
-        }
+        if positionMs >= durationMs - 3000 { watchPositions.removeValue(forKey: id) }
+        else { watchPositions[id] = WatchPosition(positionMs: positionMs, durationMs: durationMs, updatedAt: Date().timeIntervalSince1970) }
     }
 
-    // MARK: - Scoped Search History (Prefix-Free!)
+    // MARK: - Prefix-Free Scoped Search History
     func recordSearchQuery(_ raw: String, scope: SearchScope) {
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard q.count >= 2 else { return }
         var list = searchHistory[scope] ?? []
         let ql = q.lowercased()
-        // Drop entries that are prefixes of the new query (e.g. "O", "Od", "Ody" when searching "Odyssey")
         list.removeAll { existing in
             let el = existing.lowercased()
             return el == ql || ql.hasPrefix(el) || el.hasPrefix(ql)
@@ -648,20 +622,15 @@ final class AppStore: ObservableObject {
         searchHistory[scope] = Array(list.prefix(15))
     }
 
-    func clearSearchHistory(scope: SearchScope) {
-        searchHistory[scope] = []
-    }
+    func clearSearchHistory(scope: SearchScope) { searchHistory[scope] = [] }
 
-    // MARK: - IPTV Persistence
+    // MARK: - IPTV & EPG Persistence
     private func iptvCacheFile(for sourceId: String) -> URL {
         iptvCacheDir.appendingPathComponent("\(sourceId).json")
     }
 
     func loadCachedIptv() {
-        guard let activeId = activeIptvSourceId ?? iptvSources.first?.id else {
-            iptvItems = []
-            return
-        }
+        guard let activeId = activeIptvSourceId ?? iptvSources.first?.id else { iptvItems = []; return }
         activeIptvSourceId = activeId
         let url = iptvCacheFile(for: activeId)
         if let data = try? Data(contentsOf: url),
@@ -685,6 +654,12 @@ final class AppStore: ObservableObject {
         iptvItems = items
     }
 
+    func updateStalkerEndpoint(sourceId: String, endpoint: String) {
+        if let idx = iptvSources.firstIndex(where: { $0.id == sourceId }) {
+            iptvSources[idx].stalkerEndpoint = endpoint
+        }
+    }
+
     func removeIptvSource(_ source: IptvSource) {
         try? FileManager.default.removeItem(at: iptvCacheFile(for: source.id))
         iptvSources.removeAll { $0.id == source.id }
@@ -695,31 +670,43 @@ final class AppStore: ObservableObject {
     }
 
     func toggleFavorite(_ itemId: String) {
-        if iptvFavorites.contains(itemId) {
-            iptvFavorites.remove(itemId)
-        } else {
-            iptvFavorites.insert(itemId)
+        if iptvFavorites.contains(itemId) { iptvFavorites.remove(itemId) }
+        else { iptvFavorites.insert(itemId) }
+    }
+
+    func epgNow(for tvgId: String) -> EpgEntry? {
+        guard !tvgId.isEmpty else { return nil }
+        let key = tvgId.lowercased()
+        return epgEntries.first { $0.isNow && $0.channelId.lowercased() == key }
+    }
+
+    func addAndFetchEpgSource(name: String, urlString: String) async {
+        let cleanUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: cleanUrl) else { return }
+        let src = EpgSource(name: name.isEmpty ? (url.host ?? "EPG Guide") : name, url: cleanUrl)
+        epgSources.append(src)
+        if let (data, _) = try? await makeNetworkSession().data(from: url) {
+            let parsed = XmltvParser.parse(data: data)
+            epgEntries = parsed
+            showToast("Loaded \(parsed.count) EPG programmes")
         }
     }
 
     func addRecentStream(title: String, urlString: String, headers: [String: String] = [:], drmInfo: DrmInfo? = nil) {
         recentStreams.removeAll { $0.urlString == urlString }
-        let entry = RecentStream(title: title, urlString: urlString, headers: headers, drmInfo: drmInfo)
-        recentStreams.insert(entry, at: 0)
+        recentStreams.insert(RecentStream(title: title, urlString: urlString, headers: headers, drmInfo: drmInfo), at: 0)
         recentStreams = Array(recentStreams.prefix(30))
     }
 
-    // MARK: - Network Locations
     func addNetworkLocation(_ loc: NetworkLocation) {
         networkLocations.removeAll { $0.id == loc.id }
         networkLocations.insert(loc, at: 0)
     }
-
     func removeNetworkLocation(_ loc: NetworkLocation) {
         networkLocations.removeAll { $0.id == loc.id }
     }
 
-    // MARK: - Proxy URLSession
+    // MARK: - Proxy- & TLS-Aware URLSession
     func makeNetworkSession() -> URLSession {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 25
@@ -744,32 +731,24 @@ final class AppStore: ObservableObject {
                 ]
             }
         }
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: tlsDelegate, delegateQueue: nil)
     }
 
-    var vlcProxyArgument: String? {
+    var proxyArgument: String? {
         guard proxyType != .off else { return nil }
         let host = proxyHost.trimmingCharacters(in: .whitespaces)
         let port = proxyPort.trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty, !port.isEmpty else { return nil }
         let scheme = proxyType == .socks5 ? "socks5" : "http"
-        if !proxyUsername.isEmpty {
-            return "\(scheme)://\(proxyUsername):\(proxyPassword)@\(host):\(port)"
-        }
+        if !proxyUsername.isEmpty { return "\(scheme)://\(proxyUsername):\(proxyPassword)@\(host):\(port)" }
         return "\(scheme)://\(host):\(port)"
     }
 
     // MARK: - Vault PIN
     func hashPin(_ pin: String) -> String {
-        let digest = SHA256.hash(data: Data("gp_vault_\(pin)".utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: Data("gp_vault_\(pin)".utf8)).map { String(format: "%02x", $0) }.joined()
     }
-
-    func setVaultPin(_ pin: String) {
-        vaultPinHash = hashPin(pin)
-        vaultUnlocked = true
-    }
-
+    func setVaultPin(_ pin: String) { vaultPinHash = hashPin(pin); vaultUnlocked = true }
     func verifyVaultPin(_ pin: String) -> Bool {
         guard let stored = vaultPinHash else { return false }
         let ok = hashPin(pin) == stored

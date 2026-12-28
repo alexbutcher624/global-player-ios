@@ -6,9 +6,9 @@ import Photos
 import UIKit
 import VLCKit
 
-enum ActiveBackend: String {
-    case vlc = "VLC / FFmpeg"
-    case avplayer = "AVPlayer"
+enum ActivePipeline {
+    case universal // libVLC + FFmpeg core
+    case native    // hardware pipeline (Photos / Music / FairPlay / ClearKey HLS proxy)
 }
 
 struct MediaTrackOption: Identifiable, Hashable {
@@ -16,9 +16,11 @@ struct MediaTrackOption: Identifiable, Hashable {
     let name: String
 }
 
-/// Dual-engine media controller:
-/// - Embedded **VLCKit 3.6.6 / libVLC + FFmpeg** for IPTV, MPEG-TS, MKV, AVI, FLV, WMV, WebM, Opus, FLAC, DTS, AC3, RTSP, RTMP, MMS, UDP, SMB, FTP, SFTP, custom headers, 10-band EQ & 200% boost.
-/// - Native **AVPlayer + AVPictureInPictureController** for Photo Library, Music Library, MP4/MOV/M4V, and FairPlay HLS with hardware Picture-in-Picture.
+/// Unified **Global Engine**:
+/// Silently picks the optimal pipeline, decrypts MPEG-DASH ClearKey streams on-device
+/// via `DashClearKeyProxy`, resolves Stalker Portal `create_link` tokens on-demand,
+/// and executes automatic multi-stage fallback (.ts ↔ .m3u8, alternate User-Agents,
+/// secondary decoder pipeline) so users never see manual VLC/AVPlayer switches.
 @MainActor
 final class MediaPlayerEngine: NSObject, ObservableObject {
     @Published var isPlaying: Bool = false
@@ -27,12 +29,13 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     @Published var durationMs: Int64 = 0
     @Published var playbackRate: Float = 1.0
     @Published var loopMode: LoopMode = .off
-    @Published var activeBackend: ActiveBackend = .vlc
-    @Published var volumeBoostPercent: Int = 100 // 0..200% (VLC supports up to 200%)
+    @Published var activePipeline: ActivePipeline = .universal
+    @Published var volumeBoostPercent: Int = 100 // 0..200%
     @Published var isMuted: Bool = false
     @Published var errorMessage: String? = nil
     @Published var statusNote: String? = nil
     @Published var drmDiagnostic: DrmInfo? = nil
+    @Published var streamSummary: String = "Ready"
 
     // Tracks
     @Published var audioTracks: [MediaTrackOption] = []
@@ -46,7 +49,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     @Published var externalCues: [SubtitleCue] = []
     @Published var activeSubtitleText: String = ""
 
-    // Sync & Aspect & A-B Repeat
+    // Sync, Aspect, A-B Repeat, Sleep
     @Published var audioDelayMs: Int = 0
     @Published var subtitleDelayMs: Int = 0
     @Published var aspectPreset: AspectPreset = .auto
@@ -54,23 +57,24 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     @Published var abEndMs: Int64? = nil
     @Published var sleepRemainingSec: Int = 0
 
-    // PiP (available in AVPlayer mode)
+    // Picture-in-Picture
     @Published var isPipActive: Bool = false
     @Published var canStartPip: Bool = false
 
-    // Video metadata
+    // Metadata
     @Published var videoSize: CGSize = .zero
     @Published var currentItem: MediaItemModel? = nil
     @Published var queue: [MediaItemModel] = []
     @Published var currentIndex: Int = 0
 
-    // Underlying engines
-    let vlcPlayer: VLCMediaPlayer
-    let avPlayer = AVPlayer()
+    // Internal Engines
+    let universalCore: VLCMediaPlayer
+    let nativeCore = AVPlayer()
     private var pipController: AVPictureInPictureController?
-    private weak var vlcDrawableView: UIView?
+    private weak var universalDrawableView: UIView?
     private var avTimeObserver: Any?
     private var avStatusObserver: NSKeyValueObservation?
+    private var avTimeControlObserver: NSKeyValueObservation?
     private var sleepTimer: Timer?
     private var eqBands: [Float] = Array(repeating: 0, count: 10)
     private var preampDb: Float = 0
@@ -78,36 +82,47 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     private var deinterlaceMode: DeinterlaceMode = .auto
     private var networkCachingMs: Int = 1500
     private var proxyUrl: String? = nil
-    private var autoFallbackAttempted = false
-    private var endReachedCallback: (() -> Void)?
     private var lastAspectPtr: UnsafeMutablePointer<CChar>? = nil
-    private var lastCropPtr: UnsafeMutablePointer<CChar>? = nil
     private var lastKnownTitle = ""
     private var lastProgressSaveAt: TimeInterval = 0
+    private var lastTickTimeMs: Int64 = -1
+    private var lastTickWallTime: TimeInterval = 0
+    private var bufferingDebounceTask: Task<Void, Never>? = nil
+    private var endReachedCallback: (() -> Void)?
+
+    // Multi-stage silent auto-recovery queue
+    private struct RetryAttempt {
+        let url: URL
+        let pipeline: ActivePipeline
+        let userAgent: String
+        let label: String
+    }
+    private var retryQueue: [RetryAttempt] = []
+    private var currentResolvedURL: URL? = nil
+    private var currentAttemptResumeMs: Int64 = 0
 
     var onSavePosition: ((String, Int64, Int64) -> Void)?
     var onToast: ((String) -> Void)?
 
-    private static let vlcForceExtensions: Set<String> = [
+    private static let universalExtensions: Set<String> = [
         "mkv", "avi", "flv", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg",
         "ogv", "vob", "asf", "rm", "rmvb", "divx", "f4v", "mxf", "3gp", "3g2",
         "flac", "opus", "ogg", "wma", "ape", "ac3", "eac3", "dts", "mka", "amr", "wv", "tak", "mpc"
     ]
-    private static let vlcForceSchemes: Set<String> = ["rtsp", "rtmp", "rtmps", "mms", "mmsh", "udp", "rtp", "smb", "ftp", "sftp"]
+    private static let universalSchemes: Set<String> = ["rtsp", "rtmp", "rtmps", "mms", "mmsh", "udp", "rtp", "smb", "ftp", "sftp"]
 
     override init() {
-        self.vlcPlayer = VLCMediaPlayer()
+        self.universalCore = VLCMediaPlayer()
         super.init()
         configureAudioSession()
-        vlcPlayer.delegate = self
+        universalCore.delegate = self
         setupRemoteCommands()
-        observeAVPlayer()
+        observeNativeCore()
     }
 
     deinit {
         if let p = lastAspectPtr { free(p) }
-        if let c = lastCropPtr { free(c) }
-        if let obs = avTimeObserver { avPlayer.removeTimeObserver(obs) }
+        if let obs = avTimeObserver { nativeCore.removeTimeObserver(obs) }
     }
 
     private func configureAudioSession() {
@@ -116,18 +131,18 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
             try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setActive(true)
         } catch {
-            // Audio session activation may fail transiently on interrupt
+            // Transient interruption safe to ignore
         }
     }
 
-    // MARK: - View Binding
-    func attachVLCDrawable(_ view: UIView) {
-        vlcDrawableView = view
-        vlcPlayer.drawable = view
+    // MARK: - Surface Binding
+    func attachUniversalSurface(_ view: UIView) {
+        universalDrawableView = view
+        universalCore.drawable = view
     }
 
-    func attachAVPlayerLayer(_ layer: AVPlayerLayer) {
-        layer.player = avPlayer
+    func attachNativeSurface(_ layer: AVPlayerLayer) {
+        layer.player = nativeCore
         if AVPictureInPictureController.isPictureInPictureSupported() {
             let controller = AVPictureInPictureController(playerLayer: layer)
             controller?.delegate = self
@@ -139,12 +154,12 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     }
 
     func startPip() {
-        guard activeBackend == .avplayer else {
-            onToast?("PiP requires AVPlayer engine (switch Engine → AVPlayer for MP4/HLS).")
+        guard activePipeline == .native else {
+            onToast?("PiP is available for native HD, ClearKey DASH & local videos.")
             return
         }
         guard let pip = pipController, pip.isPictureInPicturePossible else {
-            onToast?("PiP is not ready yet for this stream.")
+            onToast?("Picture-in-Picture isn't ready yet.")
             return
         }
         pip.startPictureInPicture()
@@ -158,58 +173,35 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
 
     // MARK: - Settings Sync
     func applySettings(store: AppStore) {
-        hwDecoding = store.hwDecoding
+        hwDecoding = (store.playbackProfile != .compatibility) && store.hwDecoding
         deinterlaceMode = store.deinterlaceMode
-        networkCachingMs = store.networkCachingMs
-        proxyUrl = store.vlcProxyArgument
-        eqBands = store.vlcEqBands
-        preampDb = store.vlcPreampDb
+        switch store.playbackProfile {
+        case .lowLatency: networkCachingMs = 800
+        case .stable: networkCachingMs = 3500
+        case .compatibility: networkCachingMs = 2500
+        case .adaptive: networkCachingMs = store.networkCachingMs
+        }
+        proxyUrl = store.proxyArgument
+        eqBands = store.eqBands
+        preampDb = store.eqPreampDb
         loopMode = store.defaultLoopMode
         setPipAutoEnter(store.autoPipEnabled)
         applyEqualizer()
         applyDeinterlace()
     }
 
-    // MARK: - Engine Selection
-    func chooseBackend(for item: MediaItemModel, mode: PlaybackEngineMode, url: URL) -> ActiveBackend {
-        switch mode {
-        case .vlc: return .vlc
-        case .avplayer: return .avplayer
-        case .auto:
-            // FairPlay strictly requires Apple AVPlayer
-            if item.drmInfo?.scheme == .fairplay { return .avplayer }
-            // Device Photo Library & Music Library play natively with full hardware PiP
-            if item.sourceType == .photos || item.sourceType == .musicLibrary { return .avplayer }
-            // Non-HTTP protocols or custom HTTP headers always use VLC/FFmpeg
-            let scheme = (url.scheme ?? "").lowercased()
-            if Self.vlcForceSchemes.contains(scheme) { return .vlc }
-            if !item.httpHeaders.isEmpty { return .vlc }
-            // Live IPTV streams route to VLC/FFmpeg for bulletproof MPEG-TS/HLS handling
-            if item.sourceType == .iptv { return .vlc }
-            // Exotic video/audio containers & codecs route to VLC/FFmpeg
-            let ext = url.pathExtension.lowercased()
-            if Self.vlcForceExtensions.contains(ext) { return .vlc }
-            if item.sourceType == .stream && ext != "mp4" && ext != "m4v" && ext != "mov" {
-                return .vlc
-            }
-            // Local MP4/MOV/M4V/MP3/M4A use AVPlayer for crisp hardware PiP
-            return .avplayer
-        }
-    }
-
-    // MARK: - Load & Play
-    func load(
+    // MARK: - Smart Unified Routing + ClearKey DASH + Stalker + Auto-Recovery
+    func loadItem(
         item: MediaItemModel,
         queue: [MediaItemModel]? = nil,
-        resolvedURL: URL,
-        preferredMode: PlaybackEngineMode,
-        resumeMs: Int64 = 0,
-        forceBackend: ActiveBackend? = nil
+        store: AppStore,
+        resumeMs: Int64 = 0
     ) {
         stopPlaybackOnly()
+        bufferingDebounceTask?.cancel()
         errorMessage = nil
-        statusNote = nil
-        autoFallbackAttempted = false
+        statusNote = "Connecting…"
+        isBuffering = true
         currentItem = item
         drmDiagnostic = item.drmInfo
         if let q = queue, !q.isEmpty {
@@ -230,26 +222,123 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         lastKnownTitle = item.title
         durationMs = item.durationMs
         currentTimeMs = 0
+        lastTickTimeMs = -1
+        currentAttemptResumeMs = resumeMs
+        retryQueue = []
+        DashClearKeyProxy.shared.stop()
 
-        if let drm = item.drmInfo, !drm.isSupportedNativelyOnIOS {
-            statusNote = drm.iosNote
+        Task {
+            // Step 1: Resolve Stalker create_link or PHAsset or local URL
+            guard var resolvedURL = await store.resolvePlayableURL(for: item) else {
+                self.isBuffering = false
+                self.errorMessage = "Could not open this media source."
+                return
+            }
+
+            // Step 2: Intercept MPEG-DASH (.mpd) or ClearKey streams -> in-app on-device proxy!
+            let lowerStr = resolvedURL.absoluteString.lowercased()
+            let isDashOrClearKey = lowerStr.contains(".mpd") || item.drmInfo?.scheme == .clearkey
+            if isDashOrClearKey && !resolvedURL.isFileURL {
+                self.statusNote = item.drmInfo?.scheme == .clearkey ? "Preparing ClearKey stream…" : "Preparing DASH stream…"
+                do {
+                    let localHLS = try await DashClearKeyProxy.shared.prepareStream(
+                        mpdURL: resolvedURL,
+                        headers: item.httpHeaders,
+                        drmInfo: item.drmInfo,
+                        urlSession: store.makeNetworkSession()
+                    )
+                    resolvedURL = localHLS
+                    self.streamSummary = item.drmInfo?.scheme == .clearkey ? "Global Engine · ClearKey" : "Global Engine · DASH"
+                    self.currentResolvedURL = resolvedURL
+                    self.retryQueue = [
+                        RetryAttempt(url: resolvedURL, pipeline: .universal, userAgent: "GlobalPlayer/3.0", label: "Fallback pipeline")
+                    ]
+                    self.activePipeline = .native
+                    self.startNative(item: item, url: resolvedURL, resumeMs: resumeMs, userAgent: nil)
+                    self.updateNowPlayingInfo()
+                    return
+                } catch {
+                    // Fall through to universal core so non-standard DASH variants still get attempted!
+                    self.statusNote = "Trying alternate stream path…"
+                }
+            }
+
+            self.currentResolvedURL = resolvedURL
+            self.buildRetryChain(for: item, primaryURL: resolvedURL, profile: store.playbackProfile)
+            self.startNextAttempt(item: item, resumeMs: resumeMs)
+        }
+    }
+
+    private func buildRetryChain(for item: MediaItemModel, primaryURL: URL, profile: PlaybackProfile) {
+        let primaryUA = item.httpHeaders["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)"
+        let initial = chooseInitialPipeline(for: item, url: primaryURL, profile: profile)
+        let secondary: ActivePipeline = (initial == .universal) ? .native : .universal
+
+        var attempts: [RetryAttempt] = []
+        attempts.append(RetryAttempt(url: primaryURL, pipeline: initial, userAgent: primaryUA, label: "Primary"))
+
+        // If Xtream live stream has .ts <-> .m3u8 alternate, try it next!
+        if let altStr = item.alternateUriString, let altURL = URL(string: altStr) {
+            attempts.append(RetryAttempt(url: altURL, pipeline: .universal, userAgent: primaryUA, label: "Alternate format"))
+            attempts.append(RetryAttempt(url: altURL, pipeline: .native, userAgent: primaryUA, label: "Alternate HLS"))
         }
 
-        let backend = forceBackend ?? chooseBackend(for: item, mode: preferredMode, url: resolvedURL)
-        activeBackend = backend
+        // Fallback to secondary decoder pipeline (skip universal for FairPlay)
+        if item.drmInfo?.scheme != .fairplay {
+            attempts.append(RetryAttempt(url: primaryURL, pipeline: secondary, userAgent: primaryUA, label: "Secondary pipeline"))
+        }
 
-        if backend == .vlc {
-            startVLC(item: item, url: resolvedURL, resumeMs: resumeMs)
+        // For remote HTTP/HTTPS IPTV streams, retry with common IPTV User-Agents
+        if item.isRemote && (primaryURL.scheme?.lowercased().hasPrefix("http") == true) {
+            attempts.append(RetryAttempt(url: primaryURL, pipeline: .universal, userAgent: "VLC/3.0.20 LibVLC/3.0.20", label: "Compat UA"))
+        }
+        retryQueue = attempts
+    }
+
+    private func chooseInitialPipeline(for item: MediaItemModel, url: URL, profile: PlaybackProfile) -> ActivePipeline {
+        if item.drmInfo?.scheme == .fairplay { return .native }
+        if item.sourceType == .photos || item.sourceType == .musicLibrary { return .native }
+        if profile == .compatibility { return .universal }
+        let scheme = (url.scheme ?? "").lowercased()
+        if Self.universalSchemes.contains(scheme) { return .universal }
+        if !item.httpHeaders.isEmpty { return .universal }
+        let ext = url.pathExtension.lowercased()
+        if Self.universalExtensions.contains(ext) { return .universal }
+        // HLS (.m3u8) plays silky-smooth with native hardware decoding + PiP when no custom headers are required!
+        if ext == "m3u8" { return .native }
+        if item.sourceType == .iptv { return .universal }
+        return .native
+    }
+
+    private func startNextAttempt(item: MediaItemModel, resumeMs: Int64) {
+        guard !retryQueue.isEmpty else {
+            isBuffering = false
+            isPlaying = false
+            let hint: String
+            if let drm = item.drmInfo, !drm.isSupportedNativelyOnIOS {
+                hint = "\n\(drm.iosNote)"
+            } else {
+                hint = "\nThe server may be offline, geo-blocked, or expired. Try refreshing your playlist or enabling a proxy."
+            }
+            errorMessage = "Unable to play this stream.\(hint)"
+            return
+        }
+        let attempt = retryQueue.removeFirst()
+        activePipeline = attempt.pipeline
+        streamSummary = item.drmInfo?.scheme == .clearkey ? "Global Engine · ClearKey" : "Global Engine · \(item.isLive ? "Live" : "HD")"
+        if attempt.label != "Primary" {
+            statusNote = "Optimizing playback…"
+        }
+        if attempt.pipeline == .universal {
+            startUniversal(item: item, url: attempt.url, resumeMs: resumeMs, userAgent: attempt.userAgent)
         } else {
-            startAVPlayer(item: item, url: resolvedURL, resumeMs: resumeMs)
+            startNative(item: item, url: attempt.url, resumeMs: resumeMs, userAgent: attempt.userAgent)
         }
         updateNowPlayingInfo()
     }
 
-    private func startVLC(item: MediaItemModel, url: URL, resumeMs: Int64) {
+    private func startUniversal(item: MediaItemModel, url: URL, resumeMs: Int64, userAgent: String) {
         let media = url.isFileURL ? VLCMedia(path: url.path) : VLCMedia(url: url)
-
-        // Core caching & reconnection options for rock-solid IPTV & local playback
         let cache = item.isLive ? max(800, networkCachingMs) : max(600, min(networkCachingMs, 4000))
         media.addOption(":network-caching=\(cache)")
         media.addOption(":live-caching=\(cache)")
@@ -258,81 +347,71 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         media.addOption(":clock-synchro=0")
         media.addOption(":http-reconnect=1")
         media.addOption(":subsdec-encoding=UTF-8")
+        media.addOption(":http-user-agent=\(userAgent)")
         media.addOption(hwDecoding ? ":avcodec-hw=any" : ":avcodec-hw=none")
 
-        // User-Agent & HTTP headers (critical for IPTV servers!)
-        let ua = item.httpHeaders["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/2.0)"
-        media.addOption(":http-user-agent=\(ua)")
-        if let ref = item.httpHeaders["Referer"] {
-            media.addOption(":http-referrer=\(ref)")
-        }
+        if let ref = item.httpHeaders["Referer"] { media.addOption(":http-referrer=\(ref)") }
         if let cookie = item.httpHeaders["Cookie"], let host = url.host {
             _ = media.storeCookie(cookie, forHost: host, path: "/")
         }
-        if let proxy = proxyUrl {
-            media.addOption(":http-proxy=\(proxy)")
-        }
+        if let proxy = proxyUrl { media.addOption(":http-proxy=\(proxy)") }
 
-        vlcPlayer.drawable = vlcDrawableView
-        vlcPlayer.media = media
-        vlcPlayer.rate = playbackRate
+        universalCore.drawable = universalDrawableView
+        universalCore.media = media
+        universalCore.rate = playbackRate
         applyEqualizer()
         applyDeinterlace()
         applyAspect()
-        if let vlcAudio = vlcAudioObj() {
-            vlcAudio.isMuted = isMuted
-            vlcAudio.volume = Int32(max(0, min(200, volumeBoostPercent)))
+        if let a = vlcAudioObj() {
+            a.isMuted = isMuted
+            a.volume = Int32(max(0, min(200, volumeBoostPercent)))
         }
 
         isBuffering = true
-        vlcPlayer.play()
+        universalCore.play()
 
         if resumeMs > 2000 && !item.isLive {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-                guard let self, self.activeBackend == .vlc else { return }
+                guard let self, self.activePipeline == .universal else { return }
                 self.seek(toMs: resumeMs)
             }
         }
     }
 
-    private func startAVPlayer(item: MediaItemModel, url: URL, resumeMs: Int64) {
+    private func startNative(item: MediaItemModel, url: URL, resumeMs: Int64, userAgent: String?) {
+        var hdrs = item.httpHeaders
+        if let ua = userAgent, hdrs["User-Agent"] == nil { hdrs["User-Agent"] = ua }
         let avItem: AVPlayerItem
-        if !item.httpHeaders.isEmpty && !url.isFileURL {
-            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": item.httpHeaders])
+        if !hdrs.isEmpty && !url.isFileURL && url.host != "127.0.0.1" {
+            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": hdrs])
             avItem = AVPlayerItem(asset: asset)
         } else {
             avItem = AVPlayerItem(url: url)
         }
-        avItem.preferredForwardBufferDuration = 5
+        avItem.preferredForwardBufferDuration = Double(max(2, networkCachingMs / 500))
 
         avStatusObserver = avItem.observe(\.status, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor [weak self] in
-                guard let self, self.activeBackend == .avplayer else { return }
+                guard let self, self.activePipeline == .native else { return }
                 switch observed.status {
                 case .readyToPlay:
                     self.isBuffering = false
+                    self.errorMessage = nil
+                    self.statusNote = nil
                     let dur = observed.duration.seconds
                     if dur.isFinite && dur > 0 { self.durationMs = Int64(dur * 1000) }
                     if let track = observed.asset.tracks(withMediaType: .video).first {
                         let natural = track.naturalSize.applying(track.preferredTransform)
                         self.videoSize = CGSize(width: abs(natural.width), height: abs(natural.height))
                     }
-                    self.refreshAVTracks()
+                    self.refreshNativeTracks()
                     if resumeMs > 2000 && !item.isLive { self.seek(toMs: resumeMs) }
                     self.updateNowPlayingInfo()
                 case .failed:
                     self.isBuffering = false
                     self.isPlaying = false
-                    // Auto-fallback to VLC if AVPlayer cannot decode the format!
-                    if !self.autoFallbackAttempted, item.drmInfo?.scheme != .fairplay {
-                        self.autoFallbackAttempted = true
-                        self.statusNote = "Switching to built-in VLC/FFmpeg engine…"
-                        self.activeBackend = .vlc
-                        self.avPlayer.pause()
-                        self.avPlayer.replaceCurrentItem(with: nil)
-                        self.startVLC(item: item, url: url, resumeMs: resumeMs)
-                    } else {
-                        self.errorMessage = observed.error?.localizedDescription ?? "Unable to play this stream."
+                    if let cur = self.currentItem {
+                        self.startNextAttempt(item: cur, resumeMs: resumeMs)
                     }
                 default:
                     break
@@ -341,40 +420,42 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         }
 
         NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(handleAVEnded), name: .AVPlayerItemDidPlayToEndTime, object: avItem)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleNativeEnded), name: .AVPlayerItemDidPlayToEndTime, object: avItem)
 
-        avPlayer.replaceCurrentItem(with: avItem)
-        avPlayer.isMuted = isMuted
-        avPlayer.volume = Float(min(100, volumeBoostPercent)) / 100.0
-        avPlayer.play()
-        avPlayer.rate = playbackRate
+        nativeCore.replaceCurrentItem(with: avItem)
+        nativeCore.isMuted = isMuted
+        nativeCore.volume = Float(min(100, volumeBoostPercent)) / 100.0
+        nativeCore.play()
+        nativeCore.rate = playbackRate
         isPlaying = true
         isBuffering = true
     }
 
-    // MARK: - Controls
+    // MARK: - Playback Controls
     func togglePlayPause() {
         if isPlaying { pause() } else { play() }
     }
 
     func play() {
         errorMessage = nil
-        if activeBackend == .vlc {
-            vlcPlayer.play()
-            vlcPlayer.rate = playbackRate
+        if activePipeline == .universal {
+            universalCore.play()
+            universalCore.rate = playbackRate
         } else {
-            avPlayer.play()
-            avPlayer.rate = playbackRate
+            nativeCore.play()
+            nativeCore.rate = playbackRate
         }
         isPlaying = true
         updateNowPlayingInfo()
     }
 
     func pause() {
-        if activeBackend == .vlc {
-            vlcPlayer.pause()
+        bufferingDebounceTask?.cancel()
+        isBuffering = false
+        if activePipeline == .universal {
+            universalCore.pause()
         } else {
-            avPlayer.pause()
+            nativeCore.pause()
         }
         isPlaying = false
         saveProgressIfNeeded(force: true)
@@ -383,16 +464,18 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
 
     func stop() {
         saveProgressIfNeeded(force: true)
+        DashClearKeyProxy.shared.stop()
         stopPlaybackOnly()
         currentItem = nil
     }
 
     private func stopPlaybackOnly() {
-        avPlayer.pause()
-        avPlayer.replaceCurrentItem(with: nil)
+        bufferingDebounceTask?.cancel()
+        nativeCore.pause()
+        nativeCore.replaceCurrentItem(with: nil)
         avStatusObserver = nil
-        if vlcPlayer.isPlaying || vlcPlayer.state != .stopped {
-            vlcPlayer.stop()
+        if universalCore.isPlaying || universalCore.state != .stopped {
+            universalCore.stop()
         }
         isPlaying = false
         isBuffering = false
@@ -401,11 +484,10 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     func seek(toMs targetMs: Int64) {
         let clamped = max(0, durationMs > 0 ? min(targetMs, durationMs) : targetMs)
         currentTimeMs = clamped
-        if activeBackend == .vlc {
-            vlcPlayer.time = VLCTime(int: Int32(clamped))
+        if activePipeline == .universal {
+            universalCore.time = VLCTime(int: Int32(clamped))
         } else {
-            let cm = CMTime(value: clamped, timescale: 1000)
-            avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            nativeCore.seek(to: CMTime(value: clamped, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
         }
         updateSubtitleCue(at: clamped)
         updateNowPlayingInfo()
@@ -415,36 +497,41 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         seek(toMs: currentTimeMs + Int64(seconds) * 1000)
     }
 
+    func jumpToLiveEdge() {
+        guard currentItem?.isLive == true else { return }
+        if activePipeline == .native, let range = nativeCore.currentItem?.seekableTimeRanges.last?.timeRangeValue {
+            let end = CMTimeGetSeconds(CMTimeRangeGetEnd(range))
+            if end.isFinite && end > 0 {
+                nativeCore.seek(to: CMTime(seconds: max(0, end - 1.5), preferredTimescale: 600))
+            }
+        } else if let item = currentItem, let url = currentResolvedURL {
+            startUniversal(item: item, url: url, resumeMs: 0, userAgent: "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)")
+        }
+    }
+
     func setRate(_ rate: Float) {
         playbackRate = max(0.25, min(4.0, rate))
-        if activeBackend == .vlc {
-            vlcPlayer.rate = playbackRate
+        if activePipeline == .universal {
+            universalCore.rate = playbackRate
         } else if isPlaying {
-            avPlayer.rate = playbackRate
+            nativeCore.rate = playbackRate
         }
         updateNowPlayingInfo()
     }
 
-    private func vlcAudioObj() -> VLCAudio? {
-        vlcPlayer.audio
-    }
+    private func vlcAudioObj() -> VLCAudio? { universalCore.audio }
 
     func setVolumeBoost(_ percent: Int) {
         volumeBoostPercent = max(0, min(200, percent))
-        if activeBackend == .vlc {
-            if let vlcAudio = vlcAudioObj() {
-                vlcAudio.volume = Int32(volumeBoostPercent)
-                vlcAudio.isMuted = isMuted
+        if activePipeline == .universal {
+            if let a = vlcAudioObj() {
+                a.volume = Int32(volumeBoostPercent)
+                a.isMuted = isMuted
             }
         } else {
-            avPlayer.volume = Float(min(100, volumeBoostPercent)) / 100.0
-            avPlayer.isMuted = isMuted
+            nativeCore.volume = Float(min(100, volumeBoostPercent)) / 100.0
+            nativeCore.isMuted = isMuted
         }
-    }
-
-    func toggleMute() {
-        isMuted.toggle()
-        setVolumeBoost(volumeBoostPercent)
     }
 
     func setEqualizer(bands: [Float], preamp: Float) {
@@ -462,17 +549,17 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
                 band.amplification = max(-20, min(20, eqBands[idx]))
             }
         }
-        vlcPlayer.equalizer = eq
+        universalCore.equalizer = eq
     }
 
     func setAudioDelay(_ ms: Int) {
         audioDelayMs = ms
-        vlcPlayer.currentAudioPlaybackDelay = ms * 1000 // microseconds
+        universalCore.currentAudioPlaybackDelay = ms * 1000
     }
 
     func setSubtitleDelay(_ ms: Int) {
         subtitleDelayMs = ms
-        vlcPlayer.currentVideoSubTitleDelay = ms * 1000
+        universalCore.currentVideoSubTitleDelay = ms * 1000
     }
 
     func setAspect(_ preset: AspectPreset) {
@@ -481,18 +568,16 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     }
 
     private func applyAspect() {
-        guard activeBackend == .vlc else { return }
+        guard activePipeline == .universal else { return }
         if let old = lastAspectPtr { free(old); lastAspectPtr = nil }
-        if let str = presetVlcAspect() {
+        if let str = aspectPreset.ratioString {
             let dup = strdup(str)
             lastAspectPtr = dup
-            vlcPlayer.videoAspectRatio = dup
+            universalCore.videoAspectRatio = dup
         } else {
-            vlcPlayer.videoAspectRatio = nil
+            universalCore.videoAspectRatio = nil
         }
     }
-
-    private func presetVlcAspect() -> String? { aspectPreset.vlcString }
 
     func setDeinterlace(_ mode: DeinterlaceMode) {
         deinterlaceMode = mode
@@ -501,64 +586,43 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
 
     private func applyDeinterlace() {
         switch deinterlaceMode {
-        case .auto: vlcPlayer.setDeinterlace(.auto, withFilter: "blend")
-        case .on: vlcPlayer.setDeinterlace(.on, withFilter: "blend")
-        case .off: vlcPlayer.setDeinterlace(.off, withFilter: "")
-        }
-    }
-
-    func switchBackend(to backend: ActiveBackend, store: AppStore) {
-        guard let item = currentItem else { return }
-        let resume = currentTimeMs
-        Task {
-            guard let url = await store.resolvePlayableURL(for: item) else { return }
-            self.load(item: item, queue: self.queue, resolvedURL: url, preferredMode: store.engineMode, resumeMs: resume, forceBackend: backend)
-            self.onToast?("Switched to \(backend.rawValue)")
+        case .auto: universalCore.setDeinterlace(.auto, withFilter: "blend")
+        case .on: universalCore.setDeinterlace(.on, withFilter: "blend")
+        case .off: universalCore.setDeinterlace(.off, withFilter: "")
         }
     }
 
     // MARK: - Tracks & External Subtitles
     func selectAudioTrack(_ id: Int32) {
         selectedAudioTrackId = id
-        if activeBackend == .vlc {
-            vlcPlayer.currentAudioTrackIndex = id
-        } else if let group = avPlayer.currentItem?.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
+        if activePipeline == .universal {
+            universalCore.currentAudioTrackIndex = id
+        } else if let group = nativeCore.currentItem?.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
             let idx = Int(id)
-            if idx >= 0 && idx < group.options.count {
-                avPlayer.currentItem?.select(group.options[idx], in: group)
-            }
+            if idx >= 0 && idx < group.options.count { nativeCore.currentItem?.select(group.options[idx], in: group) }
         }
     }
 
     func selectSubtitleTrack(_ id: Int32) {
         selectedSubtitleTrackId = id
-        if activeBackend == .vlc {
-            vlcPlayer.currentVideoSubTitleIndex = id
-        } else if let group = avPlayer.currentItem?.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
-            if id < 0 {
-                avPlayer.currentItem?.select(nil, in: group)
-            } else {
-                let idx = Int(id)
-                if idx >= 0 && idx < group.options.count {
-                    avPlayer.currentItem?.select(group.options[idx], in: group)
-                }
-            }
+        if activePipeline == .universal {
+            universalCore.currentVideoSubTitleIndex = id
+        } else if let group = nativeCore.currentItem?.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            if id < 0 { nativeCore.currentItem?.select(nil, in: group) }
+            else if Int(id) < group.options.count { nativeCore.currentItem?.select(group.options[Int(id)], in: group) }
         }
     }
 
     func selectVideoTrack(_ id: Int32) {
         selectedVideoTrackId = id
-        if activeBackend == .vlc {
-            vlcPlayer.currentVideoTrackIndex = id
-        }
+        if activePipeline == .universal { universalCore.currentVideoTrackIndex = id }
     }
 
     func loadExternalSubtitle(url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        if activeBackend == .vlc {
-            _ = vlcPlayer.addPlaybackSlave(url, type: .subtitle, enforce: true)
-            onToast?("Subtitle loaded in VLC engine")
+        if activePipeline == .universal {
+            _ = universalCore.addPlaybackSlave(url, type: .subtitle, enforce: true)
         }
         if let text = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) {
             externalCues = SubtitleParser.parse(text)
@@ -566,43 +630,43 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         }
     }
 
-    private func refreshVLCTracks() {
+    private func refreshUniversalTracks() {
         var aList: [MediaTrackOption] = []
-        let aIds = vlcPlayer.audioTrackIndexes
-        let aNames = vlcPlayer.audioTrackNames
+        let aIds = universalCore.audioTrackIndexes
+        let aNames = universalCore.audioTrackNames
         for i in 0..<min(aIds.count, aNames.count) {
             if let num = aIds[i] as? NSNumber, let name = aNames[i] as? String {
                 aList.append(MediaTrackOption(id: num.int32Value, name: name))
             }
         }
         audioTracks = aList
-        selectedAudioTrackId = vlcPlayer.currentAudioTrackIndex
+        selectedAudioTrackId = universalCore.currentAudioTrackIndex
 
         var sList: [MediaTrackOption] = []
-        let sIds = vlcPlayer.videoSubTitlesIndexes
-        let sNames = vlcPlayer.videoSubTitlesNames
+        let sIds = universalCore.videoSubTitlesIndexes
+        let sNames = universalCore.videoSubTitlesNames
         for i in 0..<min(sIds.count, sNames.count) {
             if let num = sIds[i] as? NSNumber, let name = sNames[i] as? String {
                 sList.append(MediaTrackOption(id: num.int32Value, name: name))
             }
         }
         subtitleTracks = sList
-        selectedSubtitleTrackId = vlcPlayer.currentVideoSubTitleIndex
+        selectedSubtitleTrackId = universalCore.currentVideoSubTitleIndex
 
         var vList: [MediaTrackOption] = []
-        let vIds = vlcPlayer.videoTrackIndexes
-        let vNames = vlcPlayer.videoTrackNames
+        let vIds = universalCore.videoTrackIndexes
+        let vNames = universalCore.videoTrackNames
         for i in 0..<min(vIds.count, vNames.count) {
             if let num = vIds[i] as? NSNumber, let name = vNames[i] as? String {
                 vList.append(MediaTrackOption(id: num.int32Value, name: name))
             }
         }
         videoTracks = vList
-        selectedVideoTrackId = vlcPlayer.currentVideoTrackIndex
+        selectedVideoTrackId = universalCore.currentVideoTrackIndex
     }
 
-    private func refreshAVTracks() {
-        guard let asset = avPlayer.currentItem?.asset else { return }
+    private func refreshNativeTracks() {
+        guard let asset = nativeCore.currentItem?.asset else { return }
         if let audible = asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
             audioTracks = audible.options.enumerated().map { MediaTrackOption(id: Int32($0.offset), name: $0.element.displayName) }
         }
@@ -611,33 +675,31 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Snapshot
+    // MARK: - Snapshot & Sleep Timer
     func takeSnapshot() {
-        if activeBackend == .vlc {
+        if activePipeline == .universal {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gp_snap_\(Int(Date().timeIntervalSince1970)).png")
-            vlcPlayer.saveVideoSnapshot(at: tmp.path, withWidth: 0, andHeight: 0)
+            universalCore.saveVideoSnapshot(at: tmp.path, withWidth: 0, andHeight: 0)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 if let img = UIImage(contentsOfFile: tmp.path) {
                     UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
                     self?.onToast?("Snapshot saved to Photos")
                 } else {
-                    self?.onToast?("Snapshot not available for this stream")
+                    self?.onToast?("Snapshot unavailable for this stream")
                 }
             }
-        } else if let asset = avPlayer.currentItem?.asset {
+        } else if let asset = nativeCore.currentItem?.asset {
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
-            let t = avPlayer.currentTime()
-            if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
+            if let cg = try? gen.copyCGImage(at: nativeCore.currentTime(), actualTime: nil) {
                 UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: cg), nil, nil, nil)
                 onToast?("Snapshot saved to Photos")
             } else {
-                onToast?("Snapshot not available for this stream")
+                onToast?("Snapshot unavailable for this stream")
             }
         }
     }
 
-    // MARK: - Sleep Timer
     func setSleepTimer(minutes: Int) {
         sleepTimer?.invalidate()
         sleepTimer = nil
@@ -659,7 +721,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Queue Navigation
+    // MARK: - Queue
     func cycleLoop() {
         switch loopMode {
         case .off: loopMode = .one
@@ -670,55 +732,88 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
 
     func playNext(store: AppStore) {
         guard !queue.isEmpty else { return }
-        let next = (currentIndex + 1) % queue.count
-        playQueueIndex(next, store: store)
+        playQueueIndex((currentIndex + 1) % queue.count, store: store)
     }
 
     func playPrevious(store: AppStore) {
-        if currentTimeMs > 4000 {
-            seek(toMs: 0)
-            return
-        }
+        if currentTimeMs > 4000 { seek(toMs: 0); return }
         guard !queue.isEmpty else { return }
-        let prev = (currentIndex - 1 + queue.count) % queue.count
-        playQueueIndex(prev, store: store)
+        playQueueIndex((currentIndex - 1 + queue.count) % queue.count, store: store)
     }
 
     func playQueueIndex(_ idx: Int, store: AppStore) {
         guard queue.indices.contains(idx) else { return }
         currentIndex = idx
-        let item = queue[idx]
-        Task {
-            guard let url = await store.resolvePlayableURL(for: item) else {
-                self.errorMessage = "Could not locate media file."
-                return
-            }
-            self.load(item: item, queue: self.queue, resolvedURL: url, preferredMode: store.engineMode)
-        }
+        loadItem(item: queue[idx], queue: queue, store: store)
     }
 
     func setEndReachedHandler(_ handler: @escaping () -> Void) {
         endReachedCallback = handler
     }
 
-    // MARK: - Observers & Helpers
-    private func observeAVPlayer() {
+    // MARK: - Observers (FIXED stuck buffering spinner!)
+    private func observeNativeCore() {
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
-        avTimeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cm in
-            guard let self, self.activeBackend == .avplayer else { return }
+        avTimeObserver = nativeCore.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cm in
+            guard let self, self.activePipeline == .native else { return }
             let sec = cm.seconds
             if sec.isFinite && sec >= 0 {
                 let ms = Int64(sec * 1000)
+                if ms != self.lastTickTimeMs {
+                    self.lastTickTimeMs = ms
+                    self.lastTickWallTime = Date().timeIntervalSince1970
+                    if self.isBuffering && self.nativeCore.timeControlStatus == .playing {
+                        self.isBuffering = false
+                        self.statusNote = nil
+                    }
+                }
                 self.currentTimeMs = ms
                 self.checkABRepeat(ms: ms)
                 self.updateSubtitleCue(at: ms)
                 self.saveProgressIfNeeded(force: false)
             }
-            self.isPlaying = self.avPlayer.rate > 0
+            if let dur = self.nativeCore.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+                self.durationMs = Int64(dur * 1000)
+            }
+        }
+
+        avTimeControlObserver = nativeCore.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activePipeline == .native else { return }
+                switch player.timeControlStatus {
+                case .playing:
+                    self.bufferingDebounceTask?.cancel()
+                    self.isBuffering = false
+                    self.isPlaying = true
+                    self.errorMessage = nil
+                    self.statusNote = nil
+                case .waitingToPlayAtSpecifiedRate:
+                    self.scheduleBufferingIndicator()
+                case .paused:
+                    self.bufferingDebounceTask?.cancel()
+                    self.isBuffering = false
+                    self.isPlaying = false
+                @unknown default:
+                    break
+                }
+            }
         }
     }
 
-    @objc private func handleAVEnded() {
+    /// Shows the buffering spinner ONLY if playback is genuinely stalled for >0.7s.
+    private func scheduleBufferingIndicator() {
+        bufferingDebounceTask?.cancel()
+        bufferingDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            let elapsed = Date().timeIntervalSince1970 - self.lastTickWallTime
+            if elapsed > 0.7 || self.lastTickTimeMs < 0 {
+                self.isBuffering = true
+            }
+        }
+    }
+
+    @objc private func handleNativeEnded() {
         if loopMode == .one {
             seek(toMs: 0)
             play()
@@ -728,9 +823,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     }
 
     private func checkABRepeat(ms: Int64) {
-        if let a = abStartMs, let b = abEndMs, b > a, ms >= b {
-            seek(toMs: a)
-        }
+        if let a = abStartMs, let b = abEndMs, b > a, ms >= b { seek(toMs: a) }
     }
 
     private func updateSubtitleCue(at ms: Int64) {
@@ -772,12 +865,8 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
             MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(currentTimeMs) / 1000.0,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0
         ]
-        if let artist = currentItem?.artist, !artist.isEmpty {
-            info[MPMediaItemPropertyArtist] = artist
-        }
-        if durationMs > 0 {
-            info[MPMediaItemPropertyPlaybackDuration] = Double(durationMs) / 1000.0
-        }
+        if let artist = currentItem?.artist, !artist.isEmpty { info[MPMediaItemPropertyArtist] = artist }
+        if durationMs > 0 { info[MPMediaItemPropertyPlaybackDuration] = Double(durationMs) / 1000.0 }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }
@@ -785,51 +874,53 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
 extension MediaPlayerEngine: VLCMediaPlayerDelegate {
     nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
         Task { @MainActor [weak self] in
-            guard let self, self.activeBackend == .vlc else { return }
-            switch self.vlcPlayer.state {
-            case .opening, .buffering:
-                self.isBuffering = true
+            guard let self, self.activePipeline == .universal else { return }
+            switch self.universalCore.state {
+            case .opening:
+                self.scheduleBufferingIndicator()
+            case .buffering:
+                // KEY FIX: VLC emits repeated .buffering cache ticks EVEN WHILE PLAYING!
+                // Never stick a spinner over actively advancing frames!
+                let stalledFor = Date().timeIntervalSince1970 - self.lastTickWallTime
+                if !self.universalCore.isPlaying || stalledFor > 1.2 {
+                    self.scheduleBufferingIndicator()
+                }
             case .playing:
+                self.bufferingDebounceTask?.cancel()
                 self.isBuffering = false
                 self.isPlaying = true
                 self.errorMessage = nil
-                self.videoSize = self.vlcPlayer.videoSize
-                if let len = self.vlcPlayer.media?.length.intValue, len > 0 {
+                self.statusNote = nil
+                self.videoSize = self.universalCore.videoSize
+                if let len = self.universalCore.media?.length.intValue, len > 0 {
                     self.durationMs = Int64(len)
                 }
-                self.refreshVLCTracks()
+                self.refreshUniversalTracks()
                 self.updateNowPlayingInfo()
             case .paused:
+                self.bufferingDebounceTask?.cancel()
                 self.isBuffering = false
                 self.isPlaying = false
                 self.updateNowPlayingInfo()
             case .ended:
+                self.bufferingDebounceTask?.cancel()
                 self.isBuffering = false
                 self.isPlaying = false
                 if self.loopMode == .one {
-                    self.vlcPlayer.stop()
-                    self.vlcPlayer.play()
+                    self.universalCore.stop()
+                    self.universalCore.play()
                 } else {
                     self.endReachedCallback?()
                 }
             case .error:
+                self.bufferingDebounceTask?.cancel()
                 self.isBuffering = false
                 self.isPlaying = false
-                // Automatic Xtream .ts <-> .m3u8 fallback!
-                if !self.autoFallbackAttempted,
-                   let alt = self.currentItem?.alternateUriString,
-                   let altUrl = URL(string: alt),
-                   let item = self.currentItem {
-                    self.autoFallbackAttempted = true
-                    self.statusNote = "Retrying stream with alternate container (.\(altUrl.pathExtension.lowercased()))…"
-                    self.startVLC(item: item, url: altUrl, resumeMs: 0)
-                } else {
-                    let hint = self.drmDiagnostic?.isSupportedNativelyOnIOS == false
-                        ? "\n\(self.drmDiagnostic!.iosNote)"
-                        : "\nCheck your network, proxy, or stream headers."
-                    self.errorMessage = "Playback failed in VLC engine.\(hint)"
+                if let cur = self.currentItem {
+                    self.startNextAttempt(item: cur, resumeMs: self.currentAttemptResumeMs)
                 }
             case .stopped:
+                self.bufferingDebounceTask?.cancel()
                 self.isBuffering = false
                 self.isPlaying = false
             default:
@@ -840,19 +931,32 @@ extension MediaPlayerEngine: VLCMediaPlayerDelegate {
 
     nonisolated func mediaPlayerTimeChanged(_ aNotification: Notification) {
         Task { @MainActor [weak self] in
-            guard let self, self.activeBackend == .vlc else { return }
-            let ms = Int64(self.vlcPlayer.time.intValue)
+            guard let self, self.activePipeline == .universal else { return }
+            let ms = Int64(self.universalCore.time.intValue)
             if ms >= 0 {
+                // KEY FIX: Time tick means video IS actively playing -> immediately kill spinner!
+                if ms != self.lastTickTimeMs {
+                    self.lastTickTimeMs = ms
+                    self.lastTickWallTime = Date().timeIntervalSince1970
+                    self.bufferingDebounceTask?.cancel()
+                    if self.isBuffering { self.isBuffering = false }
+                    if !self.isPlaying { self.isPlaying = true }
+                    if self.statusNote != nil { self.statusNote = nil }
+                    if self.errorMessage != nil { self.errorMessage = nil }
+                }
                 self.currentTimeMs = ms
                 self.checkABRepeat(ms: ms)
                 self.updateSubtitleCue(at: ms)
                 self.saveProgressIfNeeded(force: false)
             }
-            if let len = self.vlcPlayer.media?.length.intValue, len > 0, self.durationMs != Int64(len) {
+            if let len = self.universalCore.media?.length.intValue, len > 0, self.durationMs != Int64(len) {
                 self.durationMs = Int64(len)
             }
-            if self.videoSize == .zero && self.vlcPlayer.videoSize != .zero {
-                self.videoSize = self.vlcPlayer.videoSize
+            if self.videoSize == .zero && self.universalCore.videoSize != .zero {
+                self.videoSize = self.universalCore.videoSize
+            }
+            if self.audioTracks.isEmpty && self.universalCore.numberOfAudioTracks > 0 {
+                self.refreshUniversalTracks()
             }
         }
     }

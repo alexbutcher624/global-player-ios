@@ -244,7 +244,7 @@ struct MiniPlayerBar: View {
                             .font(GpFont.semibold(13.5))
                             .foregroundColor(p.textPrimary)
                             .lineLimit(1)
-                        Text(item.isLive ? "LIVE · \(engine.activeBackend.rawValue)" : (item.artist.isEmpty ? engine.activeBackend.rawValue : item.artist))
+                        Text(item.isLive ? "LIVE · \(item.folderName)" : (item.artist.isEmpty ? "Global Player" : item.artist))
                             .font(GpFont.regular(11.5))
                             .foregroundColor(p.textSecondary)
                             .lineLimit(1)
@@ -304,7 +304,7 @@ struct EqualizerSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("Live 10-band equalizer powered by libVLC. Adjusts audio immediately during VLC playback.")
+                    Text("Live 10-band equalizer powered by Global Engine. Adjusts audio in real time during playback.")
                         .font(GpFont.regular(12.5))
                         .foregroundColor(p.textSecondary)
 
@@ -316,8 +316,8 @@ struct EqualizerSheet: View {
                                     selected: store.eqPresetName == preset.0
                                 ) {
                                     store.eqPresetName = preset.0
-                                    store.vlcPreampDb = preset.1
-                                    store.vlcEqBands = preset.2
+                                    store.eqPreampDb = preset.1
+                                    store.eqBands = preset.2
                                     engine.setEqualizer(bands: preset.2, preamp: preset.1)
                                 }
                             }
@@ -330,16 +330,16 @@ struct EqualizerSheet: View {
                                 .font(GpFont.semibold(13.5))
                                 .foregroundColor(p.textPrimary)
                             Spacer()
-                            Text(String(format: "%+.1f dB", store.vlcPreampDb))
+                            Text(String(format: "%+.1f dB", store.eqPreampDb))
                                 .font(GpFont.medium(12.5))
                                 .foregroundColor(p.accent)
                         }
                         Slider(value: Binding(
-                            get: { Double(store.vlcPreampDb) },
+                            get: { Double(store.eqPreampDb) },
                             set: { v in
                                 store.eqPresetName = "Custom"
-                                store.vlcPreampDb = Float(v)
-                                engine.setEqualizer(bands: store.vlcEqBands, preamp: store.vlcPreampDb)
+                                store.eqPreampDb = Float(v)
+                                engine.setEqualizer(bands: store.eqBands, preamp: store.eqPreampDb)
                             }
                         ), in: -12...12, step: 0.5)
                         .tint(p.accent)
@@ -355,18 +355,18 @@ struct EqualizerSheet: View {
                                     .foregroundColor(p.textSecondary)
                                     .frame(width: 52, alignment: .leading)
                                 Slider(value: Binding(
-                                    get: { Double(store.vlcEqBands.indices.contains(idx) ? store.vlcEqBands[idx] : 0) },
+                                    get: { Double(store.eqBands.indices.contains(idx) ? store.eqBands[idx] : 0) },
                                     set: { v in
-                                        var copy = store.vlcEqBands
+                                        var copy = store.eqBands
                                         if copy.count != 10 { copy = Array(repeating: 0, count: 10) }
                                         copy[idx] = Float(v)
                                         store.eqPresetName = "Custom"
-                                        store.vlcEqBands = copy
-                                        engine.setEqualizer(bands: copy, preamp: store.vlcPreampDb)
+                                        store.eqBands = copy
+                                        engine.setEqualizer(bands: copy, preamp: store.eqPreampDb)
                                     }
                                 ), in: -15...15, step: 0.5)
                                 .tint(p.accent)
-                                Text(String(format: "%+.0f", store.vlcEqBands.indices.contains(idx) ? store.vlcEqBands[idx] : 0))
+                                Text(String(format: "%+.0f", store.eqBands.indices.contains(idx) ? store.eqBands[idx] : 0))
                                     .font(GpFont.medium(11.5))
                                     .foregroundColor(p.textPrimary)
                                     .frame(width: 30, alignment: .trailing)
@@ -378,7 +378,7 @@ struct EqualizerSheet: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Volume Boost (VLC)")
+                            Text("Volume Boost")
                                 .font(GpFont.semibold(13.5))
                                 .foregroundColor(p.textPrimary)
                             Spacer()

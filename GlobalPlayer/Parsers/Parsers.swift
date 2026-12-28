@@ -19,9 +19,8 @@ enum PipeURLParser {
             let trimmedPair = pair.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let eq = trimmedPair.firstIndex(of: "=") else { continue }
             let key = String(trimmedPair[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let val = String(trimmedPair[trimmedPair.index(after: eq)...])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .removingPercentEncoding ?? String(trimmedPair[trimmedPair.index(after: eq)...])
+            let rawVal = String(trimmedPair[trimmedPair.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let val = rawVal.removingPercentEncoding ?? rawVal
             if !key.isEmpty && !val.isEmpty {
                 headers[normalizeHeaderKey(key)] = val
             }
@@ -36,8 +35,23 @@ enum PipeURLParser {
         case "origin": return "Origin"
         case "cookie": return "Cookie"
         case "authorization", "auth": return "Authorization"
+        case "x-forwarded-for": return "X-Forwarded-For"
         default: return raw
         }
+    }
+}
+
+enum PlaylistAutoParser {
+    static func parse(content: String, sourceId: String) -> M3uParser.ParseResult {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("[playlist]") {
+            return M3uParser.ParseResult(items: PlsParser.parse(content: trimmed, sourceId: sourceId), epgUrl: nil)
+        }
+        if lower.contains("<playlist") && lower.contains("<tracklist") {
+            return M3uParser.ParseResult(items: XspfParser.parse(content: trimmed, sourceId: sourceId), epgUrl: nil)
+        }
+        return M3uParser.parse(content: trimmed, sourceId: sourceId)
     }
 }
 
@@ -58,7 +72,11 @@ enum M3uParser {
         var pendingHeaders: [String: String] = [:]
         var pendingDrm: DrmInfo? = nil
 
-        let lines = content.components(separatedBy: .newlines)
+        let lines = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
@@ -69,26 +87,42 @@ enum M3uParser {
             }
 
             if line.hasPrefix("#EXTINF") {
-                pendingGroup = extractAttribute(line, name: "group-title") ?? "General"
+                pendingGroup = extractAttribute(line, name: "group-title") ?? pendingGroup
                 pendingLogo = extractAttribute(line, name: "tvg-logo")
                 pendingTvgId = extractAttribute(line, name: "tvg-id") ?? ""
-                if let comma = line.lastIndex(of: ",") {
-                    pendingTitle = String(line[line.index(after: comma)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
+                pendingTitle = extractInfTitleIgnoringQuotes(line)
                 if pendingTitle.isEmpty {
                     pendingTitle = extractAttribute(line, name: "tvg-name") ?? "Channel"
                 }
                 continue
             }
 
+            if line.hasPrefix("#EXTGRP:") {
+                let grp = String(line.dropFirst("#EXTGRP:".count)).trimmingCharacters(in: .whitespaces)
+                if !grp.isEmpty { pendingGroup = grp }
+                continue
+            }
+
             if line.hasPrefix("#EXTVLCOPT:") {
                 let opt = String(line.dropFirst("#EXTVLCOPT:".count))
-                if opt.lowercased().hasPrefix("http-user-agent=") {
+                let optLower = opt.lowercased()
+                if optLower.hasPrefix("http-user-agent=") {
                     pendingHeaders["User-Agent"] = String(opt.dropFirst("http-user-agent=".count))
-                } else if opt.lowercased().hasPrefix("http-referrer=") {
+                } else if optLower.hasPrefix("http-referrer=") {
                     pendingHeaders["Referer"] = String(opt.dropFirst("http-referrer=".count))
-                } else if opt.lowercased().hasPrefix("http-origin=") {
+                } else if optLower.hasPrefix("http-origin=") {
                     pendingHeaders["Origin"] = String(opt.dropFirst("http-origin=".count))
+                } else if optLower.hasPrefix("http-cookie=") {
+                    pendingHeaders["Cookie"] = String(opt.dropFirst("http-cookie=".count))
+                }
+                continue
+            }
+
+            if line.hasPrefix("#EXTHTTP:") {
+                let jsonStr = String(line.dropFirst("#EXTHTTP:".count)).trimmingCharacters(in: .whitespaces)
+                if let d = jsonStr.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: String] {
+                    for (k, v) in obj { pendingHeaders[k] = v }
                 }
                 continue
             }
@@ -113,15 +147,11 @@ enum M3uParser {
                     let keyVal = String(prop.dropFirst("inputstream.adaptive.license_key=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                     var info = pendingDrm ?? DrmInfo()
                     info.licenseUrlOrKey = keyVal
-                    if info.scheme == .none && keyVal.contains(":") && !keyVal.lowercased().hasPrefix("http") {
+                    if info.scheme == .none && (keyVal.hasPrefix("{") || keyVal.contains(":")) && !keyVal.lowercased().hasPrefix("http") {
                         info.scheme = .clearkey
                     }
-                    if info.scheme == .clearkey, keyVal.contains(":"), !keyVal.hasPrefix("{"), !keyVal.lowercased().hasPrefix("http") {
-                        let parts = keyVal.components(separatedBy: ":")
-                        if parts.count == 2 {
-                            info.keyIdHex = parts[0].trimmingCharacters(in: .whitespaces)
-                            info.keyHex = parts[1].trimmingCharacters(in: .whitespaces)
-                        }
+                    if info.scheme == .clearkey {
+                        populateClearKeyFields(&info, raw: keyVal)
                     }
                     pendingDrm = info
                 } else if lower.hasPrefix("inputstream.adaptive.stream_headers=") {
@@ -180,6 +210,70 @@ enum M3uParser {
         return ParseResult(items: items, epgUrl: epgUrl)
     }
 
+    static func populateClearKeyFields(_ info: inout DrmInfo, raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") {
+            let dict = DashClearKeyProxy.parseClearKeyJSON(trimmed)
+            for (kid, keyData) in dict {
+                if info.keyIdHex.isEmpty {
+                    info.keyIdHex = kid
+                    info.keyHex = keyData.hexString
+                } else {
+                    info.extraKeys[kid] = keyData.hexString
+                }
+            }
+            return
+        }
+        guard !trimmed.lowercased().hasPrefix("http") else { return }
+        for pair in trimmed.components(separatedBy: ",") {
+            let parts = pair.trimmingCharacters(in: .whitespaces).components(separatedBy: ":")
+            guard parts.count >= 2 else { continue }
+            let kidNorm = normalizeKeyToHex(parts[0])
+            let keyNorm = normalizeKeyToHex(parts[1])
+            guard !kidNorm.isEmpty && !keyNorm.isEmpty else { continue }
+            if info.keyIdHex.isEmpty {
+                info.keyIdHex = kidNorm
+                info.keyHex = keyNorm
+            } else {
+                info.extraKeys[kidNorm] = keyNorm
+            }
+            if parts.count >= 3 {
+                let ivNorm = normalizeKeyToHex(parts[2])
+                if !ivNorm.isEmpty { info.clearKeyIvHex = ivNorm }
+            }
+        }
+    }
+
+    private static func normalizeKeyToHex(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "-", with: "")
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        if cleaned.count == 32 && cleaned.unicodeScalars.allSatisfy({ hexChars.contains($0) }) {
+            return cleaned.lowercased()
+        }
+        if let d = Data.fromBase64URL(cleaned), d.count == 16 {
+            return d.hexString
+        }
+        return cleaned.lowercased()
+    }
+
+    /// Correctly skips commas inside double-quoted `#EXTINF` attributes like `group-title="News, UK"`.
+    private static func extractInfTitleIgnoringQuotes(_ line: String) -> String {
+        var inQuotes = false
+        var lastCommaOutsideQuotes: String.Index? = nil
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let c = line[idx]
+            if c == "\"" {
+                inQuotes.toggle()
+            } else if c == "," && !inQuotes {
+                lastCommaOutsideQuotes = idx
+            }
+            idx = line.index(after: idx)
+        }
+        guard let comma = lastCommaOutsideQuotes else { return "" }
+        return String(line[line.index(after: comma)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private static func extractAttribute(_ line: String, name: String) -> String? {
         let pattern = "\(name)=\"([^\"]*)\""
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
@@ -188,6 +282,79 @@ enum M3uParser {
               match.numberOfRanges >= 2 else { return nil }
         let val = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
         return val.isEmpty ? nil : val
+    }
+}
+
+enum PlsParser {
+    static func parse(content: String, sourceId: String) -> [PlaylistItem] {
+        var files: [Int: String] = [:]
+        var titles: [Int: String] = [:]
+        for raw in content.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq]).lowercased()
+            let val = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if key.hasPrefix("file"), let n = Int(key.dropFirst(4)) { files[n] = val }
+            else if key.hasPrefix("title"), let n = Int(key.dropFirst(5)) { titles[n] = val }
+        }
+        return files.keys.sorted().compactMap { n in
+            guard let url = files[n], !url.isEmpty else { return nil }
+            let title = titles[n] ?? "Stream \(n)"
+            return PlaylistItem(id: "\(sourceId)_pls_\(n)", sourceId: sourceId, title: title, streamUrl: url, group: "Playlist", kind: .live)
+        }
+    }
+}
+
+enum XspfParser {
+    static func parse(content: String, sourceId: String) -> [PlaylistItem] {
+        let helper = XspfDelegate(sourceId: sourceId)
+        guard let data = content.data(using: .utf8) else { return [] }
+        let xml = XMLParser(data: data)
+        xml.delegate = helper
+        xml.parse()
+        return helper.items
+    }
+
+    private final class XspfDelegate: NSObject, XMLParserDelegate {
+        let sourceId: String
+        var items: [PlaylistItem] = []
+        var curTag = ""
+        var curTitle = ""
+        var curLoc = ""
+        var curImg = ""
+        init(sourceId: String) { self.sourceId = sourceId }
+
+        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+            curTag = elementName.lowercased()
+            if curTag == "track" { curTitle = ""; curLoc = ""; curImg = "" }
+        }
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            switch curTag {
+            case "title": curTitle += string
+            case "location": curLoc += string
+            case "image": curImg += string
+            default: break
+            }
+        }
+        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+            if elementName.lowercased() == "track" {
+                let loc = curLoc.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !loc.isEmpty {
+                    let t = curTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let img = curImg.trimmingCharacters(in: .whitespacesAndNewlines)
+                    items.append(PlaylistItem(
+                        id: "\(sourceId)_xspf_\(items.count)",
+                        sourceId: sourceId,
+                        title: t.isEmpty ? "Stream" : t,
+                        streamUrl: loc,
+                        group: "Playlist",
+                        logoUrl: img.isEmpty ? nil : img,
+                        kind: .live
+                    ))
+                }
+            }
+            curTag = ""
+        }
     }
 }
 
@@ -223,7 +390,6 @@ enum XtreamClient {
         let seriesCats = buildCategoryMap(await seriesCatsTask)
 
         var items: [PlaylistItem] = []
-
         let primaryExt = (preferredExt == .m3u8) ? "m3u8" : "ts"
         let altExt = (preferredExt == .m3u8) ? "ts" : "m3u8"
 
@@ -235,15 +401,13 @@ enum XtreamClient {
             let group = liveCats[catId] ?? "Live TV"
             let icon = stringVal(row["stream_icon"])
             let epgId = stringVal(row["epg_channel_id"])
-            let primaryUrl = "\(base)/live/\(u)/\(p)/\(sid).\(primaryExt)"
-            let fallbackUrl = "\(base)/live/\(u)/\(p)/\(sid).\(altExt)"
             items.append(
                 PlaylistItem(
                     id: "\(source.id)_live_\(sid)",
                     sourceId: source.id,
                     title: name,
-                    streamUrl: primaryUrl,
-                    alternateUrl: fallbackUrl,
+                    streamUrl: "\(base)/live/\(u)/\(p)/\(sid).\(primaryExt)",
+                    alternateUrl: "\(base)/live/\(u)/\(p)/\(sid).\(altExt)",
                     group: group,
                     logoUrl: icon.isEmpty ? nil : icon,
                     kind: .live,
@@ -262,13 +426,12 @@ enum XtreamClient {
             let icon = stringVal(row["stream_icon"])
             let ext = stringVal(row["container_extension"]).ifEmpty("mp4")
             let rating = stringVal(row["rating"])
-            let url = "\(base)/movie/\(u)/\(p)/\(sid).\(ext)"
             items.append(
                 PlaylistItem(
                     id: "\(source.id)_vod_\(sid)",
                     sourceId: source.id,
                     title: name,
-                    streamUrl: url,
+                    streamUrl: "\(base)/movie/\(u)/\(p)/\(sid).\(ext)",
                     group: group,
                     logoUrl: icon.isEmpty ? nil : icon,
                     kind: .movie,
@@ -307,11 +470,7 @@ enum XtreamClient {
         return items
     }
 
-    static func fetchSeriesEpisodes(
-        source: IptvSource,
-        seriesId: String,
-        session: URLSession
-    ) async throws -> [SeriesEpisode] {
+    static func fetchSeriesEpisodes(source: IptvSource, seriesId: String, session: URLSession) async throws -> [SeriesEpisode] {
         let base = normalizeBaseURL(source.urlOrPath)
         let u = source.username.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.username
         let p = source.password.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.password
@@ -319,12 +478,10 @@ enum XtreamClient {
             return []
         }
         var req = URLRequest(url: url)
-        req.setValue("GlobalPlayer/2.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)", forHTTPHeaderField: "User-Agent")
         let (data, _) = try await session.data(for: req)
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let episodesDict = root["episodes"] as? [String: Any] else {
-            return []
-        }
+              let episodesDict = root["episodes"] as? [String: Any] else { return [] }
         var out: [SeriesEpisode] = []
         for (seasonKey, val) in episodesDict {
             let sNum = Int(seasonKey) ?? 1
@@ -337,8 +494,7 @@ enum XtreamClient {
                 let title = stringVal(ep["title"]).ifEmpty("S\(sNum)E\(eNum)")
                 let info = ep["info"] as? [String: Any]
                 let dur = stringVal(info?["duration"])
-                let streamUrl = "\(base)/series/\(u)/\(p)/\(eid).\(ext)"
-                out.append(SeriesEpisode(id: eid, title: title, season: sNum, episodeNum: eNum, streamUrl: streamUrl, durationLabel: dur, containerExt: ext))
+                out.append(SeriesEpisode(id: eid, title: title, season: sNum, episodeNum: eNum, streamUrl: "\(base)/series/\(u)/\(p)/\(eid).\(ext)", durationLabel: dur, containerExt: ext))
             }
         }
         return out.sorted { ($0.season, $0.episodeNum) < ($1.season, $1.episodeNum) }
@@ -347,13 +503,11 @@ enum XtreamClient {
     private static func fetchDictArray(_ urlStr: String, session: URLSession) async -> [[String: Any]] {
         guard let url = URL(string: urlStr) else { return [] }
         var req = URLRequest(url: url)
-        req.setValue("GlobalPlayer/2.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
-        }
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
         return arr
     }
 
@@ -394,9 +548,7 @@ enum SubtitleParser {
                   let end = parseTimestamp(parts[1]) else { continue }
             let textLines = Array(lines[(arrowIdx + 1)...]).joined(separator: "\n")
             let cleaned = stripTags(textLines)
-            if !cleaned.isEmpty {
-                cues.append(SubtitleCue(startMs: start, endMs: end, text: cleaned))
-            }
+            if !cleaned.isEmpty { cues.append(SubtitleCue(startMs: start, endMs: end, text: cleaned)) }
         }
         return cues.sorted { $0.startMs < $1.startMs }
     }

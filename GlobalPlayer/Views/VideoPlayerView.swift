@@ -4,40 +4,40 @@ import MediaPlayer
 import UniformTypeIdentifiers
 import UIKit
 
-struct VLCVideoDrawableView: UIViewRepresentable {
+struct UniversalVideoSurface: UIViewRepresentable {
     let engine: MediaPlayerEngine
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         view.backgroundColor = .black
         view.isUserInteractionEnabled = false
-        engine.attachVLCDrawable(view)
+        engine.attachUniversalSurface(view)
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        engine.attachVLCDrawable(uiView)
+        engine.attachUniversalSurface(uiView)
     }
 }
 
-final class AVPlayerContainerView: UIView {
+final class NativePlayerHostView: UIView {
     override static var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
 }
 
-struct AVVideoSurfaceView: UIViewRepresentable {
+struct NativeVideoSurface: UIViewRepresentable {
     let engine: MediaPlayerEngine
     let zoomMode: ZoomMode
 
-    func makeUIView(context: Context) -> AVPlayerContainerView {
-        let v = AVPlayerContainerView()
+    func makeUIView(context: Context) -> NativePlayerHostView {
+        let v = NativePlayerHostView()
         v.backgroundColor = .black
-        engine.attachAVPlayerLayer(v.playerLayer)
+        engine.attachNativeSurface(v.playerLayer)
         applyGravity(v.playerLayer)
         return v
     }
 
-    func updateUIView(_ uiView: AVPlayerContainerView, context: Context) {
+    func updateUIView(_ uiView: NativePlayerHostView, context: Context) {
         applyGravity(uiView.playerLayer)
     }
 
@@ -64,7 +64,12 @@ struct VideoPlayerView: View {
     @State private var lastPinchScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
+
+    // FIXED: True 450ms hold-to-2x speed (NEVER fires on single tap!)
+    @State private var longPressTask: Task<Void, Never>? = nil
     @State private var isFastForwarding2x = false
+    @State private var preHoldRate: Float = 1.0
+
     @State private var brightnessValue: Double = Double(UIScreen.main.brightness)
     @State private var gestureOverlay: String? = nil
     @State private var gestureIcon: String? = nil
@@ -89,19 +94,19 @@ struct VideoPlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // Video Rendering Layer (scaled & panned; subtitles stay OUTSIDE!)
+            // Video Surface (zoom/pan applies here; subtitles stay pinned outside!)
             Group {
-                if engine.activeBackend == .vlc {
-                    VLCVideoDrawableView(engine: engine)
+                if engine.activePipeline == .universal {
+                    UniversalVideoSurface(engine: engine)
                 } else {
-                    AVVideoSurfaceView(engine: engine, zoomMode: zoomMode)
+                    NativeVideoSurface(engine: engine, zoomMode: zoomMode)
                 }
             }
             .scaleEffect(pinchScale)
             .offset(panOffset)
             .ignoresSafeArea()
 
-            // Pinned External Subtitles (NEVER move offscreen during zoom/pan!)
+            // Pinned External Subtitles (NEVER move offscreen when zooming/panning!)
             if !engine.activeSubtitleText.isEmpty {
                 VStack {
                     Spacer()
@@ -109,40 +114,52 @@ struct VideoPlayerView: View {
                         .font(GpFont.semibold(store.subtitleFontSize))
                         .foregroundColor(.white)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 14)
                         .padding(.vertical, 6)
                         .background(Color.black.opacity(store.subtitleBgOpacity))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .padding(.horizontal, 24)
-                        .padding(.bottom, showControls ? 116 : 36)
+                        .padding(.bottom, showControls ? 120 : 38)
                 }
                 .allowsHitTesting(false)
                 .ignoresSafeArea(edges: .bottom)
             }
 
-            // Unified Gesture Capture Surface
+            // Unified Gesture Capture Layer (single tap = toggle HUD; true 0.45s hold = 2x speed!)
             if !isLocked {
                 Color.clear
                     .contentShape(Rectangle())
                     .ignoresSafeArea()
                     .onTapGesture(count: 2) {
+                        cancelHoldTo2x()
                         engine.togglePlayPause()
                         flashOverlay(icon: engine.isPlaying ? "play.fill" : "pause.fill", text: engine.isPlaying ? "Play" : "Pause")
                         scheduleAutoHide()
                     }
                     .onTapGesture(count: 1) {
+                        cancelHoldTo2x()
                         withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
                         if showControls { scheduleAutoHide() }
                     }
-                    .onLongPressGesture(minimumDuration: 0.45, pressing: { pressing in
+                    .onLongPressGesture(minimumDuration: 0.45, maximumDistance: 18, pressing: { isPressing in
                         guard store.longPress2xEnabled else { return }
-                        if pressing {
-                            isFastForwarding2x = true
-                            engine.setRate(2.0)
-                            flashOverlay(icon: "forward.fill", text: "2.0× Speed")
-                        } else if isFastForwarding2x {
-                            isFastForwarding2x = false
-                            engine.setRate(store.defaultSpeed)
+                        if isPressing {
+                            // Wait a FULL 450ms before entering 2x speed!
+                            longPressTask?.cancel()
+                            longPressTask = Task {
+                                try? await Task.sleep(nanoseconds: 450_000_000)
+                                guard !Task.isCancelled else { return }
+                                await MainActor.run {
+                                    guard !isFastForwarding2x else { return }
+                                    preHoldRate = engine.playbackRate
+                                    isFastForwarding2x = true
+                                    engine.setRate(2.0)
+                                    let gen = UIImpactFeedbackGenerator(style: .medium)
+                                    gen.impactOccurred()
+                                }
+                            }
+                        } else {
+                            cancelHoldTo2x()
                         }
                     }, perform: {})
                     .simultaneousGesture(unifiedDragGesture)
@@ -156,64 +173,82 @@ struct VideoPlayerView: View {
                     }
             }
 
-            // Buffering Spinner
+            // Active 2x Speed Pill (only while genuinely holding >= 0.45s!)
+            if isFastForwarding2x {
+                VStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "forward.fill")
+                        Text("2× Speed")
+                            .font(GpFont.bold(13))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 54)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
+            // True Buffering Indicator (only when genuinely stalled >0.7s, never stuck!)
             if engine.isBuffering && engine.errorMessage == nil {
                 VStack(spacing: 10) {
                     ProgressView()
                         .progressViewStyle(.circular)
                         .tint(.white)
-                        .scaleEffect(1.25)
+                        .scaleEffect(1.2)
                     Text(engine.statusNote ?? "Buffering…")
                         .font(GpFont.medium(12.5))
-                        .foregroundColor(.white.opacity(0.9))
+                        .foregroundColor(.white.opacity(0.92))
                 }
-                .padding(18)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .allowsHitTesting(false)
             }
 
-            // Live Gesture HUD
+            // Gesture HUD
             if let text = gestureOverlay {
-                VStack(spacing: 8) {
+                VStack(spacing: 7) {
                     if let icon = gestureIcon {
                         Image(systemName: icon)
-                            .font(.system(size: 24, weight: .semibold))
+                            .font(.system(size: 23, weight: .semibold))
                             .foregroundColor(.white)
                     }
                     Text(text)
-                        .font(GpFont.bold(15))
+                        .font(GpFont.bold(14.5))
                         .foregroundColor(.white)
                 }
                 .padding(.horizontal, 22)
-                .padding(.vertical, 14)
-                .background(Color.black.opacity(0.68))
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.vertical, 13)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .allowsHitTesting(false)
             }
 
-            // Error Card with Honest DRM / Retry
+            // Clean Error Card
             if let err = engine.errorMessage {
                 VStack(spacing: 14) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 34))
+                        .font(.system(size: 32))
                         .foregroundColor(p.warning)
-                    Text("Stream Unavailable")
+                    Text("Playback Unavailable")
                         .font(GpFont.bold(17))
                         .foregroundColor(.white)
                     Text(err)
                         .font(GpFont.regular(13))
-                        .foregroundColor(.white.opacity(0.82))
+                        .foregroundColor(.white.opacity(0.84))
                         .multilineTextAlignment(.center)
                     HStack(spacing: 10) {
                         Button {
-                            let nextBackend: ActiveBackend = engine.activeBackend == .vlc ? .avplayer : .vlc
-                            engine.switchBackend(to: nextBackend, store: store)
+                            engine.pause()
+                            dismiss()
                         } label: {
-                            Text("Try \(engine.activeBackend == .vlc ? "AVPlayer" : "VLC")")
-                                .font(GpFont.semibold(13))
+                            Text("Close")
+                                .font(GpFont.semibold(13.5))
                                 .foregroundColor(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 9)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9.5)
                                 .background(Color.white.opacity(0.18))
                                 .clipShape(Capsule())
                         }
@@ -222,19 +257,18 @@ struct VideoPlayerView: View {
                             startPlayback(ignoreResume: true)
                         } label: {
                             Text("Retry")
-                                .font(GpFont.semibold(13))
-                                .foregroundColor(.black)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 9)
-                                .background(.white)
+                                .font(GpFont.bold(13.5))
+                                .foregroundColor(p.onAccent)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 9.5)
+                                .background(p.accent)
                                 .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(22)
-                .background(Color(hex: 0x121215).opacity(0.95))
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .padding(24)
             }
 
@@ -249,14 +283,12 @@ struct VideoPlayerView: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "lock.fill")
-                                    Text("Unlock")
-                                        .font(GpFont.semibold(13))
+                                    Text("Unlock").font(GpFont.semibold(13))
                                 }
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 9)
-                                .background(Color.black.opacity(0.65))
-                                .clipShape(Capsule())
+                                .background(.ultraThinMaterial, in: Capsule())
                             }
                             .buttonStyle(.plain)
                             Spacer()
@@ -286,6 +318,7 @@ struct VideoPlayerView: View {
             scheduleAutoHide()
         }
         .onDisappear {
+            cancelHoldTo2x()
             hideTask?.cancel()
             if !engine.isPipActive {
                 engine.pause()
@@ -312,10 +345,18 @@ struct VideoPlayerView: View {
         }
     }
 
-    // MARK: - Controls Overlay
+    private func cancelHoldTo2x() {
+        longPressTask?.cancel()
+        longPressTask = nil
+        if isFastForwarding2x {
+            isFastForwarding2x = false
+            engine.setRate(preHoldRate)
+        }
+    }
+
+    // MARK: - Liquid Glass Controls Overlay (ZERO VLC/AV switcher buttons!)
     private var controlsOverlay: some View {
         VStack(spacing: 0) {
-            // Top Gradient Bar
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
                     Button {
@@ -323,11 +364,10 @@ struct VideoPlayerView: View {
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 17, weight: .bold))
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundColor(.white)
                             .frame(width: 36, height: 36)
-                            .background(Color.black.opacity(0.4))
-                            .clipShape(Circle())
+                            .background(.ultraThinMaterial, in: Circle())
                     }
                     .buttonStyle(.plain)
 
@@ -337,9 +377,17 @@ struct VideoPlayerView: View {
                             .foregroundColor(.white)
                             .lineLimit(1)
                         HStack(spacing: 6) {
-                            Text(engine.activeBackend == .vlc ? "VLC · FFmpeg" : "AVPlayer · HW")
-                                .font(GpFont.semibold(10.5))
-                                .foregroundColor(.white.opacity(0.85))
+                            if engine.currentItem?.isLive == true {
+                                HStack(spacing: 4) {
+                                    Circle().fill(p.liveRed).frame(width: 6, height: 6)
+                                    Text("LIVE").font(GpFont.bold(10.5)).foregroundColor(.white)
+                                }
+                            }
+                            if engine.videoSize != .zero {
+                                Text("\(Int(engine.videoSize.height))p")
+                                    .font(GpFont.semibold(10.5))
+                                    .foregroundColor(.white.opacity(0.82))
+                            }
                             if let drm = engine.drmDiagnostic, let badge = drm.scheme.badge {
                                 BadgePill(text: badge, color: drm.isSupportedNativelyOnIOS ? p.success : p.warning, textColor: .black)
                             }
@@ -351,71 +399,41 @@ struct VideoPlayerView: View {
 
                     Spacer()
 
-                    // Live Engine Switcher Pill (zero heavy border)
-                    Menu {
-                        Button {
-                            engine.switchBackend(to: .vlc, store: store)
-                        } label: {
-                            Label("VLC / FFmpeg", systemImage: engine.activeBackend == .vlc ? "checkmark" : "cpu")
-                        }
-                        Button {
-                            engine.switchBackend(to: .avplayer, store: store)
-                        } label: {
-                            Label("AVPlayer (PiP)", systemImage: engine.activeBackend == .avplayer ? "checkmark" : "pip")
-                        }
-                    } label: {
-                        Text(engine.activeBackend == .vlc ? "VLC" : "AV")
-                            .font(GpFont.bold(11.5))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.18))
-                            .clipShape(Capsule())
-                    }
-
-                    Button {
-                        showTracksSheet = true
-                    } label: {
+                    Button { showTracksSheet = true } label: {
                         Image(systemName: "captions.bubble")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 15.5, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.white.opacity(0.16))
-                            .clipShape(Circle())
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
                     }
                     .buttonStyle(.plain)
 
-                    Button {
-                        showInfoSheet = true
-                    } label: {
+                    Button { showInfoSheet = true } label: {
                         Image(systemName: "info")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.white.opacity(0.16))
-                            .clipShape(Circle())
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
 
-                // Customizable Shortcut Pills under title (borderless translucent!)
+                // Customizable Shortcut Bar
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(store.shortcutOrder) { shortcut in
                             shortcutPill(shortcut)
                         }
-                        Button {
-                            showCustomiseSheet = true
-                        } label: {
+                        Button { showCustomiseSheet = true } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "slider.horizontal.3")
                                 Text("Customise")
                             }
                             .font(GpFont.semibold(11.5))
-                            .foregroundColor(.white.opacity(0.9))
+                            .foregroundColor(.white.opacity(0.92))
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.12))
+                            .background(Color.white.opacity(0.14))
                             .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
@@ -426,14 +444,14 @@ struct VideoPlayerView: View {
             .padding(.top, 14)
             .padding(.bottom, 18)
             .background(
-                LinearGradient(colors: [Color.black.opacity(0.78), .clear], startPoint: .top, endPoint: .bottom)
+                LinearGradient(colors: [Color.black.opacity(0.8), .clear], startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea(edges: .top)
             )
 
             Spacer()
 
-            // Center Playback Cluster
-            HStack(spacing: 34) {
+            // Center Transport Cluster
+            HStack(spacing: 38) {
                 Button {
                     engine.seekBy(seconds: -store.seekStepSeconds)
                     flashOverlay(icon: "gobackward.\(store.seekStepSeconds)", text: "-\(store.seekStepSeconds)s")
@@ -451,10 +469,11 @@ struct VideoPlayerView: View {
                 } label: {
                     Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 32, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 68, height: 68)
-                        .background(p.accent.opacity(0.9))
+                        .foregroundColor(p.onAccent)
+                        .frame(width: 70, height: 70)
+                        .background(p.accent)
                         .clipShape(Circle())
+                        .shadow(color: p.accent.opacity(0.45), radius: 14, y: 4)
                 }
                 .buttonStyle(.plain)
 
@@ -472,45 +491,49 @@ struct VideoPlayerView: View {
 
             Spacer()
 
-            // Bottom Seek + Controls Bar
-            VStack(spacing: 8) {
+            // Bottom Glass Scrubber & Actions
+            VStack(spacing: 10) {
                 if engine.currentItem?.isLive == true {
                     HStack {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Circle().fill(p.liveRed).frame(width: 7, height: 7)
-                            Text("LIVE")
-                                .font(GpFont.bold(11.5))
-                                .foregroundColor(.white)
+                            Text("LIVE · \(engine.currentItem?.folderName ?? "Channel")")
+                                .font(GpFont.semibold(12))
+                                .foregroundColor(.white.opacity(0.92))
+                                .lineLimit(1)
                         }
                         Spacer()
-                        Text(engine.currentItem?.folderName ?? "Live TV")
-                            .font(GpFont.medium(11.5))
-                            .foregroundColor(.white.opacity(0.75))
+                        Button {
+                            engine.jumpToLiveEdge()
+                            flashOverlay(icon: "dot.radiowaves.left.and.right", text: "Live Edge")
+                        } label: {
+                            Text("Go Live")
+                                .font(GpFont.bold(11.5))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(p.liveRed.opacity(0.9))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                 } else {
                     HStack(spacing: 10) {
                         Text(Formatters.duration(engine.currentTimeMs))
-                            .font(GpFont.semibold(12))
-                            .foregroundColor(.white)
-                            .monospacedDigit()
+                            .font(GpFont.semibold(12)).foregroundColor(.white).monospacedDigit()
                         CinemaSeekBar(
                             currentMs: engine.currentTimeMs,
                             durationMs: engine.durationMs,
                             abStartMs: engine.abStartMs,
                             abEndMs: engine.abEndMs,
-                            onSeek: { ms in
-                                engine.seek(toMs: ms)
-                                scheduleAutoHide()
-                            }
+                            onSeek: { ms in engine.seek(toMs: ms); scheduleAutoHide() }
                         )
                         Text(Formatters.duration(engine.durationMs))
-                            .font(GpFont.semibold(12))
-                            .foregroundColor(.white.opacity(0.8))
-                            .monospacedDigit()
+                            .font(GpFont.semibold(12)).foregroundColor(.white.opacity(0.82)).monospacedDigit()
                     }
                 }
 
-                HStack(spacing: 16) {
+                HStack(spacing: 18) {
                     Button { isLocked = true } label: {
                         Image(systemName: "lock.open").font(.system(size: 18)).foregroundColor(.white)
                     }.buttonStyle(.plain)
@@ -529,28 +552,20 @@ struct VideoPlayerView: View {
                     if pinchScale > 1.05 {
                         Button {
                             withAnimation(.spring()) {
-                                pinchScale = 1.0
-                                lastPinchScale = 1.0
-                                panOffset = .zero
-                                lastPanOffset = .zero
+                                pinchScale = 1.0; lastPinchScale = 1.0; panOffset = .zero; lastPanOffset = .zero
                             }
                         } label: {
                             Text(String(format: "%.1f× Reset", pinchScale))
-                                .font(GpFont.bold(11.5))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.18))
-                                .clipShape(Capsule())
+                                .font(GpFont.bold(11.5)).foregroundColor(.white)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Color.white.opacity(0.2)).clipShape(Capsule())
                         }.buttonStyle(.plain)
                     }
 
-                    Button {
-                        engine.startPip()
-                    } label: {
+                    Button { engine.startPip() } label: {
                         Image(systemName: "pip.enter")
                             .font(.system(size: 18))
-                            .foregroundColor(engine.activeBackend == .avplayer ? .white : .white.opacity(0.45))
+                            .foregroundColor(engine.activePipeline == .native ? .white : .white.opacity(0.45))
                     }.buttonStyle(.plain)
 
                     Button { showQueueSheet = true } label: {
@@ -589,7 +604,6 @@ struct VideoPlayerView: View {
             case .loop: return engine.loopMode == .off ? "Loop" : engine.loopMode.label
             case .speed: return String(format: "%.2g×", engine.playbackRate)
             case .aspect: return engine.aspectPreset.label
-            case .engine: return engine.activeBackend == .vlc ? "VLC" : "AV"
             case .boost: return "\(engine.volumeBoostPercent)%"
             case .sleep: return engine.sleepRemainingSec > 0 ? "\(engine.sleepRemainingSec / 60)m" : "Sleep"
             case .abRepeat:
@@ -604,10 +618,8 @@ struct VideoPlayerView: View {
             scheduleAutoHide()
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: shortcut.icon)
-                    .font(.system(size: 11, weight: .semibold))
-                Text(title)
-                    .font(GpFont.semibold(11.5))
+                Image(systemName: shortcut.icon).font(.system(size: 11, weight: .semibold))
+                Text(title).font(GpFont.semibold(11.5))
             }
             .foregroundColor(active ? p.onAccent : .white)
             .padding(.horizontal, 11)
@@ -621,20 +633,14 @@ struct VideoPlayerView: View {
     private func handleShortcut(_ s: PlayerShortcut) {
         switch s {
         case .loop: engine.cycleLoop()
-        case .speed: showMoreSheet = true
+        case .speed, .audioDelay, .subDelay: showMoreSheet = true
         case .eq: showEqSheet = true
-        case .audioDelay: showMoreSheet = true
-        case .subDelay: showMoreSheet = true
         case .aspect:
             let all = AspectPreset.allCases
             let nextIdx = ((all.firstIndex(of: engine.aspectPreset) ?? 0) + 1) % all.count
             engine.setAspect(all[nextIdx])
             flashOverlay(icon: "aspectratio", text: "Aspect: \(all[nextIdx].label)")
-        case .engine:
-            let next: ActiveBackend = engine.activeBackend == .vlc ? .avplayer : .vlc
-            engine.switchBackend(to: next, store: store)
-        case .snapshot:
-            engine.takeSnapshot()
+        case .snapshot: engine.takeSnapshot()
         case .sleep:
             let mins = engine.sleepRemainingSec == 0 ? 15 : (engine.sleepRemainingSec < 1800 ? 30 : 0)
             engine.setSleepTimer(minutes: mins)
@@ -647,8 +653,7 @@ struct VideoPlayerView: View {
                 engine.abEndMs = max(engine.abStartMs! + 1000, engine.currentTimeMs)
                 flashOverlay(icon: "repeat.circle.fill", text: "A–B Loop Active")
             } else {
-                engine.abStartMs = nil
-                engine.abEndMs = nil
+                engine.abStartMs = nil; engine.abEndMs = nil
                 flashOverlay(icon: "repeat.circle", text: "A–B Cleared")
             }
         case .deinterlace:
@@ -664,10 +669,11 @@ struct VideoPlayerView: View {
         }
     }
 
-    // MARK: - Gestures
+    // MARK: - Gestures (drag immediately cancels hold-to-2x!)
     private var unifiedDragGesture: some Gesture {
         DragGesture(minimumDistance: 16)
             .onChanged { value in
+                cancelHoldTo2x()
                 let dx = value.translation.width
                 let dy = value.translation.height
                 if pinchScale > 1.05 {
@@ -708,18 +714,11 @@ struct VideoPlayerView: View {
                 }
             }
             .onEnded { _ in
-                if pinchScale > 1.05 {
-                    lastPanOffset = panOffset
-                    return
-                }
-                if gestureMode == .seek, let target = pendingSeekMs {
-                    engine.seek(toMs: target)
-                }
+                if pinchScale > 1.05 { lastPanOffset = panOffset; return }
+                if gestureMode == .seek, let target = pendingSeekMs { engine.seek(toMs: target) }
                 brightnessValue = Double(UIScreen.main.brightness)
-                gestureMode = .none
-                dragStartMs = nil
-                pendingSeekMs = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                gestureMode = .none; dragStartMs = nil; pendingSeekMs = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                     if gestureMode == .none { gestureOverlay = nil; gestureIcon = nil }
                 }
             }
@@ -728,6 +727,7 @@ struct VideoPlayerView: View {
     private var pinchGesture: some Gesture {
         MagnificationGesture()
             .onChanged { value in
+                cancelHoldTo2x()
                 pinchScale = max(1.0, min(4.0, lastPinchScale * value))
                 gestureIcon = "plus.magnifyingglass"
                 gestureOverlay = String(format: "Zoom %.1f×", pinchScale)
@@ -737,13 +737,12 @@ struct VideoPlayerView: View {
                 if pinchScale <= 1.05 {
                     withAnimation { pinchScale = 1.0; lastPinchScale = 1.0; panOffset = .zero; lastPanOffset = .zero }
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                     gestureOverlay = nil; gestureIcon = nil
                 }
             }
     }
 
-    // MARK: - Playback Start
     private func startPlayback(ignoreResume: Bool, confirmedResumeMs: Int64? = nil) {
         guard let item = store.activeVideoItem else { return }
         if !ignoreResume, confirmedResumeMs == nil, !item.isLive,
@@ -757,14 +756,7 @@ struct VideoPlayerView: View {
                 return
             }
         }
-        let resume = confirmedResumeMs ?? 0
-        Task {
-            guard let url = await store.resolvePlayableURL(for: item) else {
-                engine.errorMessage = "Could not open this media file. Ensure Photos/Folder permissions are granted."
-                return
-            }
-            engine.load(item: item, queue: store.activeVideoQueue, resolvedURL: url, preferredMode: store.engineMode, resumeMs: resume)
-        }
+        engine.loadItem(item: item, queue: store.activeVideoQueue, store: store, resumeMs: confirmedResumeMs ?? 0)
     }
 
     private func scheduleAutoHide() {
@@ -799,34 +791,26 @@ struct VideoPlayerView: View {
                             ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0], id: \.self) { r in
                                 Text(String(format: "%.2g×", r)).tag(r)
                             }
-                        }
-                        .pickerStyle(.menu)
+                        }.pickerStyle(.menu)
                     }
                     HStack {
                         Text("Loop Mode").font(GpFont.medium(14))
                         Spacer()
                         Picker("", selection: $engine.loopMode) {
                             ForEach(LoopMode.allCases) { m in Text(m.label).tag(m) }
-                        }
-                        .pickerStyle(.menu)
+                        }.pickerStyle(.menu)
                     }
                     HStack {
                         Text("Aspect Ratio").font(GpFont.medium(14))
                         Spacer()
                         Picker("", selection: Binding(get: { engine.aspectPreset }, set: { engine.setAspect($0) })) {
                             ForEach(AspectPreset.allCases) { a in Text(a.label).tag(a) }
-                        }
-                        .pickerStyle(.menu)
+                        }.pickerStyle(.menu)
                     }
-                    Button {
-                        showMoreSheet = false
-                        showEqSheet = true
-                    } label: {
-                        Label("10-Band Equalizer", systemImage: "slider.vertical.3")
-                            .font(GpFont.medium(14))
+                    Button { showMoreSheet = false; showEqSheet = true } label: {
+                        Label("10-Band Equalizer", systemImage: "slider.vertical.3").font(GpFont.medium(14))
                     }
                 }
-
                 Section("Audio & Brightness") {
                     VStack(alignment: .leading) {
                         HStack {
@@ -835,8 +819,7 @@ struct VideoPlayerView: View {
                             Text("\(Int(brightnessValue * 100))%").font(GpFont.semibold(12.5))
                         }
                         Slider(value: $brightnessValue, in: 0.05...1.0)
-                            .onChange(of: brightnessValue) { UIScreen.main.brightness = $0 }
-                            .tint(p.accent)
+                            .onChange(of: brightnessValue) { UIScreen.main.brightness = $0 }.tint(p.accent)
                     }
                     VStack(alignment: .leading) {
                         HStack {
@@ -849,31 +832,17 @@ struct VideoPlayerView: View {
                             .tint(engine.volumeBoostPercent > 100 ? p.warning : p.accent)
                     }
                 }
-
-                Section("Sync Adjustments (VLC Engine)") {
-                    Stepper("Audio Delay: \(engine.audioDelayMs) ms", value: Binding(
-                        get: { engine.audioDelayMs },
-                        set: { engine.setAudioDelay($0) }
-                    ), in: -5000...5000, step: 50)
-                    .font(GpFont.medium(13.5))
-                    Stepper("Subtitle Delay: \(engine.subtitleDelayMs) ms", value: Binding(
-                        get: { engine.subtitleDelayMs },
-                        set: { engine.setSubtitleDelay($0) }
-                    ), in: -5000...5000, step: 100)
-                    .font(GpFont.medium(13.5))
+                Section("Sync Adjustments") {
+                    Stepper("Audio Delay: \(engine.audioDelayMs) ms", value: Binding(get: { engine.audioDelayMs }, set: { engine.setAudioDelay($0) }), in: -5000...5000, step: 50)
+                        .font(GpFont.medium(13.5))
+                    Stepper("Subtitle Delay: \(engine.subtitleDelayMs) ms", value: Binding(get: { engine.subtitleDelayMs }, set: { engine.setSubtitleDelay($0) }), in: -5000...5000, step: 100)
+                        .font(GpFont.medium(13.5))
                 }
-
-                Section("Picture-in-Picture & Tools") {
-                    Button {
-                        showMoreSheet = false
-                        engine.startPip()
-                    } label: {
-                        Label("Enter Picture-in-Picture (AVPlayer)", systemImage: "pip.enter")
+                Section("Tools") {
+                    Button { showMoreSheet = false; engine.startPip() } label: {
+                        Label("Enter Picture-in-Picture", systemImage: "pip.enter")
                     }
-                    Button {
-                        showMoreSheet = false
-                        engine.takeSnapshot()
-                    } label: {
+                    Button { showMoreSheet = false; engine.takeSnapshot() } label: {
                         Label("Save Frame Snapshot to Photos", systemImage: "camera")
                     }
                     HStack {
@@ -890,11 +859,7 @@ struct VideoPlayerView: View {
             }
             .navigationTitle("Player Controls")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showMoreSheet = false }
-                }
-            }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showMoreSheet = false } } }
         }
         .presentationDetents([.medium, .large])
     }
@@ -904,27 +869,21 @@ struct VideoPlayerView: View {
             List {
                 Section("Audio Tracks") {
                     if engine.audioTracks.isEmpty {
-                        Text("No selectable audio tracks detected yet.").font(GpFont.regular(13)).foregroundColor(p.textSecondary)
+                        Text("No alternate audio tracks detected.").font(GpFont.regular(13)).foregroundColor(p.textSecondary)
                     } else {
                         ForEach(engine.audioTracks) { t in
-                            Button {
-                                engine.selectAudioTrack(t.id)
-                            } label: {
+                            Button { engine.selectAudioTrack(t.id) } label: {
                                 HStack {
                                     Text(t.name).font(GpFont.medium(14)).foregroundColor(p.textPrimary)
                                     Spacer()
-                                    if engine.selectedAudioTrackId == t.id {
-                                        Image(systemName: "checkmark").foregroundColor(p.accent)
-                                    }
+                                    if engine.selectedAudioTrackId == t.id { Image(systemName: "checkmark").foregroundColor(p.accent) }
                                 }
                             }
                         }
                     }
                 }
                 Section("Subtitles") {
-                    Button {
-                        engine.selectSubtitleTrack(-1)
-                    } label: {
+                    Button { engine.selectSubtitleTrack(-1) } label: {
                         HStack {
                             Text("Off").font(GpFont.medium(14)).foregroundColor(p.textPrimary)
                             Spacer()
@@ -932,9 +891,7 @@ struct VideoPlayerView: View {
                         }
                     }
                     ForEach(engine.subtitleTracks) { t in
-                        Button {
-                            engine.selectSubtitleTrack(t.id)
-                        } label: {
+                        Button { engine.selectSubtitleTrack(t.id) } label: {
                             HStack {
                                 Text(t.name).font(GpFont.medium(14)).foregroundColor(p.textPrimary)
                                 Spacer()
@@ -942,20 +899,14 @@ struct VideoPlayerView: View {
                             }
                         }
                     }
-                    Button {
-                        showTracksSheet = false
-                        showSubPicker = true
-                    } label: {
-                        Label("Load External Subtitle (.srt / .vtt)", systemImage: "doc.badge.plus")
-                            .font(GpFont.semibold(13.5))
+                    Button { showTracksSheet = false; showSubPicker = true } label: {
+                        Label("Load External Subtitle (.srt / .vtt)", systemImage: "doc.badge.plus").font(GpFont.semibold(13.5))
                     }
                 }
                 if !engine.videoTracks.isEmpty {
-                    Section("Video Quality / Tracks") {
+                    Section("Video Quality") {
                         ForEach(engine.videoTracks) { t in
-                            Button {
-                                engine.selectVideoTrack(t.id)
-                            } label: {
+                            Button { engine.selectVideoTrack(t.id) } label: {
                                 HStack {
                                     Text(t.name).font(GpFont.medium(14)).foregroundColor(p.textPrimary)
                                     Spacer()
@@ -968,11 +919,7 @@ struct VideoPlayerView: View {
             }
             .navigationTitle("Audio & Subtitles")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showTracksSheet = false }
-                }
-            }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showTracksSheet = false } } }
         }
         .presentationDetents([.medium, .large])
     }
@@ -987,29 +934,19 @@ struct VideoPlayerView: View {
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title)
-                                    .font(GpFont.semibold(13.5))
-                                    .foregroundColor(idx == engine.currentIndex ? p.accent : p.textPrimary)
-                                    .lineLimit(1)
-                                Text(item.folderName)
-                                    .font(GpFont.regular(11.5))
-                                    .foregroundColor(p.textSecondary)
+                                Text(item.title).font(GpFont.semibold(13.5))
+                                    .foregroundColor(idx == engine.currentIndex ? p.accent : p.textPrimary).lineLimit(1)
+                                Text(item.folderName).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary)
                             }
                             Spacer()
-                            if idx == engine.currentIndex {
-                                Image(systemName: "waveform").foregroundColor(p.accent)
-                            }
+                            if idx == engine.currentIndex { Image(systemName: "waveform").foregroundColor(p.accent) }
                         }
                     }
                 }
             }
             .navigationTitle("Up Next (\(engine.queue.count))")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showQueueSheet = false }
-                }
-            }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showQueueSheet = false } } }
         }
         .presentationDetents([.medium, .large])
     }
@@ -1018,46 +955,29 @@ struct VideoPlayerView: View {
         NavigationStack {
             List {
                 if let item = engine.currentItem {
-                    Section("Media") {
+                    Section("Stream Diagnostics") {
                         LabeledContent("Title", value: item.title)
+                        LabeledContent("Engine", value: engine.streamSummary)
                         LabeledContent("Source", value: item.sourceType.label)
-                        LabeledContent("Engine", value: engine.activeBackend.rawValue)
                         if engine.videoSize != .zero {
                             LabeledContent("Resolution", value: "\(Int(engine.videoSize.width))×\(Int(engine.videoSize.height))")
                         }
-                        if item.sizeBytes > 0 {
-                            LabeledContent("Size", value: Formatters.fileSize(item.sizeBytes))
-                        }
-                        LabeledContent("HW Decoding", value: store.hwDecoding ? "Enabled" : "Software")
+                        if item.sizeBytes > 0 { LabeledContent("Size", value: Formatters.fileSize(item.sizeBytes)) }
+                        LabeledContent("Profile", value: store.playbackProfile.label)
+                        LabeledContent("HW Acceleration", value: store.hwDecoding ? "Enabled" : "Software")
                     }
                     if let drm = item.drmInfo {
-                        Section("DRM & Protection Diagnostics") {
+                        Section("Protection & Encryption") {
                             LabeledContent("Scheme", value: drm.scheme.displayName)
-                            LabeledContent("Native iOS Decrypt", value: drm.isSupportedNativelyOnIOS ? "Yes" : "Limited / Unsupported")
-                            Text(drm.iosNote)
-                                .font(GpFont.regular(12.5))
-                                .foregroundColor(p.textSecondary)
-                            if !drm.keyIdHex.isEmpty {
-                                LabeledContent("Key ID", value: String(drm.keyIdHex.prefix(16)) + "…")
-                            }
+                            LabeledContent("On-Device Support", value: drm.isSupportedNativelyOnIOS ? "Supported" : "Unsupported by iOS")
+                            Text(drm.iosNote).font(GpFont.regular(12.5)).foregroundColor(p.textSecondary)
                         }
                     }
-                    Section("PiP Compatibility") {
-                        Text(engine.activeBackend == .avplayer
-                             ? "Native Apple Picture-in-Picture is active for this AVPlayer stream."
-                             : "Playing in built-in libVLC/FFmpeg engine. Background audio works continuously; switch Engine → AVPlayer for native iOS PiP on MP4/MOV/HLS streams.")
-                            .font(GpFont.regular(12.5))
-                            .foregroundColor(p.textSecondary)
-                    }
                 }
             }
-            .navigationTitle("Stream & Diagnostics")
+            .navigationTitle("Stream Info")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showInfoSheet = false }
-                }
-            }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showInfoSheet = false } } }
         }
         .presentationDetents([.medium, .large])
     }
@@ -1069,9 +989,7 @@ struct VideoPlayerView: View {
                     let isOn = store.shortcutOrder.contains(s)
                     Button {
                         if isOn {
-                            if store.shortcutOrder.count > 2 {
-                                store.shortcutOrder.removeAll { $0 == s }
-                            }
+                            if store.shortcutOrder.count > 2 { store.shortcutOrder.removeAll { $0 == s } }
                         } else {
                             store.shortcutOrder.append(s)
                         }
@@ -1088,11 +1006,7 @@ struct VideoPlayerView: View {
             }
             .navigationTitle("Player Shortcuts")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showCustomiseSheet = false }
-                }
-            }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showCustomiseSheet = false } } }
         }
         .presentationDetents([.medium])
     }

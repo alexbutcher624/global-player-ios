@@ -48,12 +48,12 @@ struct ToolsHubView: View {
                     // Engine Summary Card
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Image(systemName: "cpu.fill").foregroundColor(p.accent)
-                            Text("Dual Playback Engine")
+                            Image(systemName: "sparkles.tv.fill").foregroundColor(p.accent)
+                            Text("Global Engine")
                                 .font(GpFont.bold(15))
                                 .foregroundColor(p.textPrimary)
                         }
-                        Text("Built-in VLCKit 3.6 (libVLC + FFmpeg) decodes MKV, AVI, MPEG-TS, FLV, WMV, WebM, FLAC, Opus, DTS, AC3, RTSP, RTMP, SMB, FTP & IPTV directly inside the app — paired with Apple AVPlayer for native hardware Picture-in-Picture & FairPlay.")
+                        Text("Built-in unified playback engine decodes MKV, AVI, MPEG-TS, FLV, WMV, WebM, FLAC, Opus, DTS, AC3, RTSP, RTMP, SMB, FTP, SFTP, Xtream Codes, Stalker Portal (MAC), and ClearKey DASH (.mpd) streams automatically with multi-step recovery & Picture-in-Picture.")
                             .font(GpFont.regular(12.5))
                             .foregroundColor(p.textSecondary)
                     }
@@ -509,37 +509,70 @@ struct LinkedFoldersView: View {
     }
 }
 
-// MARK: - XMLTV EPG Viewer
+// MARK: - XMLTV EPG Guide & Source Manager
 struct EpgView: View {
     @Environment(\.gpPalette) private var p
     @EnvironmentObject private var store: AppStore
+    @State private var showAdd = false
+    @State private var epgName = ""
+    @State private var epgUrl = ""
 
     var body: some View {
         NavigationStack {
             List {
-                if store.epgEntries.isEmpty {
-                    Text("No EPG schedule loaded yet. Playlists with url-tvg automatically load XMLTV programme guides.")
-                        .font(GpFont.regular(13.5))
-                        .foregroundColor(p.textSecondary)
-                } else {
-                    ForEach(store.epgEntries.prefix(120)) { e in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(e.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary)
-                                Spacer()
-                                if e.isNow { BadgePill(text: "NOW", color: p.liveRed) }
-                            }
-                            Text("\(e.channelId) · \(Formatters.clock(e.start))–\(Formatters.clock(e.end))")
-                                .font(GpFont.medium(11.5)).foregroundColor(p.accent)
-                            if !e.description.isEmpty {
-                                Text(e.description).font(GpFont.regular(12)).foregroundColor(p.textSecondary).lineLimit(2)
+                if !store.epgSources.isEmpty {
+                    Section("EPG Sources") {
+                        ForEach(store.epgSources) { s in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(s.name).font(GpFont.semibold(14)).foregroundColor(p.textPrimary)
+                                Text(s.url).font(GpFont.regular(11.5)).foregroundColor(p.textSecondary).lineLimit(1)
                             }
                         }
-                        .padding(.vertical, 3)
+                    }
+                }
+                Section("Programmes") {
+                    if store.epgEntries.isEmpty {
+                        Text("No EPG schedule loaded yet. Playlists with url-tvg load guides automatically, or tap + to add an XMLTV EPG URL.")
+                            .font(GpFont.regular(13.5))
+                            .foregroundColor(p.textSecondary)
+                    } else {
+                        ForEach(store.epgEntries.prefix(150)) { e in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(e.title).font(GpFont.semibold(14)).foregroundColor(p.textPrimary)
+                                    Spacer()
+                                    if e.isNow { BadgePill(text: "NOW", color: p.liveRed) }
+                                }
+                                Text("\(e.channelId) · \(Formatters.clock(e.start))–\(Formatters.clock(e.end))")
+                                    .font(GpFont.medium(11.5)).foregroundColor(p.accent)
+                                if e.isNow {
+                                    ProgressView(value: e.progress).tint(p.accent)
+                                }
+                                if !e.description.isEmpty {
+                                    Text(e.description).font(GpFont.regular(12)).foregroundColor(p.textSecondary).lineLimit(2)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
                     }
                 }
             }
             .navigationTitle("EPG Guide")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { showAdd = true } label: { Image(systemName: "plus") }
+                }
+            }
+            .alert("Add XMLTV EPG URL", isPresented: $showAdd) {
+                TextField("Name (optional)", text: $epgName)
+                TextField("https://example.com/epg.xml", text: $epgUrl)
+                Button("Cancel", role: .cancel) {}
+                Button("Add") {
+                    let n = epgName; let u = epgUrl
+                    epgName = ""; epgUrl = ""
+                    Task { await store.addAndFetchEpgSource(name: n, urlString: u) }
+                }
+            }
         }
     }
 }
