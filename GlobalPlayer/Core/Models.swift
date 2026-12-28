@@ -719,7 +719,7 @@ struct AppConstants {
     static let telegramDeepLink = "tg://resolve?domain=Gautamkumar718"
     static let telegramWebLink = "https://t.me/Gautamkumar718"
     static let legalDisclaimer = "Global Player is a media player only and does not provide any content."
-    static let appVersion = "5.0.0"
+    static let appVersion = "6.0.0"
     static let eqFrequencies: [String] = ["31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
 }
 

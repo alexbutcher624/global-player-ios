@@ -594,8 +594,10 @@ final class DashClearKeyProxy {
             "#EXT-X-MAP:URI=\"/init_\(track.id).mp4\""
         ]
         if track.isLive {
-            let startOffset = min(12.0, max(4.0, maxSegDur * 2.5))
-            lines.append(String(format: "#EXT-X-START:TIME-OFFSET=-%.1f,PRECISE=NO", startOffset))
+            let totalDur = track.segments.reduce(0.0) { $0 + max(0.5, $1.durationSec) }
+            let rawOffset = min(10.0, max(2.0, maxSegDur * 2.0))
+            let safeOffset = min(rawOffset, max(1.0, totalDur - maxSegDur))
+            lines.append(String(format: "#EXT-X-START:TIME-OFFSET=-%.1f,PRECISE=NO", safeOffset))
         } else {
             lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
         }

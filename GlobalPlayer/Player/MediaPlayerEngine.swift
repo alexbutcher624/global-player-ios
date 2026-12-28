@@ -102,6 +102,9 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     private var lastTickTimeMs: Int64 = -1
     private var lastTickWallTime: TimeInterval = 0
     private var bufferingDebounceTask: Task<Void, Never>? = nil
+    private var autoPlayWatchdogTask: Task<Void, Never>? = nil
+    private var stallNudgeTask: Task<Void, Never>? = nil
+    private var userRequestedPause: Bool = false
     private var endReachedCallback: (() -> Void)?
 
     // Multi-stage silent auto-recovery queue
@@ -208,15 +211,32 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
             return
         }
 
-        // Case 2: Currently on universal core -> seamlessly promote .m3u8 OR live .ts (via LocalLiveTsProxy) to native for REAL Apple System PiP!
+        // Case 2: Currently on universal core -> seamlessly promote .m3u8, Apple-native VOD (.mp4/.m4v/.mov),
+        // OR live .ts (via LocalLiveTsProxy) to native for REAL Apple System PiP!
         guard let item = currentItem else { return }
         if let alt = item.alternateUriString, alt.lowercased().contains(".m3u8"), let altUrl = URL(string: alt) {
             pendingSystemPip = true
             onToast?("Preparing Picture-in-Picture…")
+            userRequestedPause = false
             activePipeline = .native
             universalCore.stop()
             startNative(item: item, url: altUrl, resumeMs: item.isLive ? 0 : currentTimeMs, userAgent: nil)
             return
+        }
+        if !item.isLive, let rawUrl = currentResolvedURL {
+            let ext = rawUrl.pathExtension.lowercased()
+            let nativeVodExts: Set<String> = ["mp4", "m4v", "mov", "m3u8"]
+            if nativeVodExts.contains(ext) {
+                pendingSystemPip = true
+                onToast?("Preparing Picture-in-Picture…")
+                userRequestedPause = false
+                let resumeAt = max(0, currentTimeMs)
+                activePipeline = .native
+                universalCore.stop()
+                let ua = item.httpHeaders["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/6.0)"
+                startNative(item: item, url: rawUrl, resumeMs: resumeAt, userAgent: ua)
+                return
+            }
         }
         if item.isLive, let rawUrl = currentResolvedURL, rawUrl.scheme?.lowercased().hasPrefix("http") == true,
            let st = store ?? lastStoreRef {
@@ -225,6 +245,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
             Task {
                 do {
                     let localHLS = try await LocalLiveTsProxy.shared.start(sourceURL: rawUrl, headers: item.httpHeaders, urlSession: st.makeNetworkSession())
+                    self.userRequestedPause = false
                     self.activePipeline = .native
                     self.universalCore.stop()
                     self.startNative(item: item, url: localHLS, resumeMs: 0, userAgent: nil)
@@ -235,7 +256,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
             }
             return
         }
-        onToast?("System PiP requires an Apple-compatible stream (MP4/MOV/HLS/TS/DASH).")
+        onToast?("System PiP requires an Apple-compatible format (MP4/MOV/M4V/HLS/TS/DASH).")
     }
 
     func applyVideoAdjustments() {
@@ -299,6 +320,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         stopPlaybackOnly()
         bufferingDebounceTask?.cancel()
         pendingSystemPip = false
+        userRequestedPause = false
         lastStoreRef = store
         errorMessage = nil
         statusNote = "Connecting…"
@@ -351,7 +373,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
                     self.streamSummary = item.drmInfo?.scheme == .clearkey ? "Global Engine · ClearKey" : "Global Engine · DASH"
                     self.currentResolvedURL = resolvedURL
                     self.retryQueue = [
-                        RetryAttempt(url: resolvedURL, pipeline: .universal, userAgent: "GlobalPlayer/5.0", label: "Fallback pipeline")
+                        RetryAttempt(url: resolvedURL, pipeline: .universal, userAgent: "GlobalPlayer/6.0", label: "Fallback pipeline")
                     ]
                     self.activePipeline = .native
                     self.startNative(item: item, url: resolvedURL, resumeMs: resumeMs, userAgent: nil)
@@ -412,9 +434,10 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         if !item.httpHeaders.isEmpty { return .universal }
         let ext = url.pathExtension.lowercased()
         if Self.universalExtensions.contains(ext) { return .universal }
-        // HLS (.m3u8) plays silky-smooth with native hardware decoding + PiP when no custom headers are required!
-        if ext == "m3u8" { return .native }
-        if item.sourceType == .iptv { return .universal }
+        // Native Apple hardware pipeline handles MP4, M4V, MOV & HLS (.m3u8) — including
+        // Xtream Movies & Series — with silky decoding and 100% genuine Apple System PiP!
+        if ext == "m3u8" || ext == "mp4" || ext == "m4v" || ext == "mov" { return .native }
+        if !item.isLive { return .native }
         return .native
     }
 
@@ -466,7 +489,9 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
 
         universalCore.drawable = universalDrawableView
         universalCore.media = media
-        universalCore.rate = playbackRate
+        if abs(playbackRate - 1.0) > 0.02 {
+            universalCore.rate = playbackRate
+        }
         applyEqualizer()
         applyDeinterlace()
         applyAspect()
@@ -476,7 +501,9 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         }
 
         isBuffering = true
+        isPlaying = true
         universalCore.play()
+        scheduleAutoPlayWatchdog()
 
         if resumeMs > 2000 && !item.isLive {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
@@ -496,17 +523,15 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         } else {
             avItem = AVPlayerItem(url: url)
         }
-        avItem.preferredForwardBufferDuration = item.isLive ? 6.0 : 5.0
-        nativeCore.automaticallyWaitsToMinimizeStalling = !item.isLive
+        avItem.preferredForwardBufferDuration = item.isLive ? 3.0 : 5.0
+        nativeCore.automaticallyWaitsToMinimizeStalling = true
 
-        avStatusObserver = avItem.observe(\.status, options: [.new]) { [weak self] observed, _ in
+        avStatusObserver = avItem.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.activePipeline == .native else { return }
                 switch observed.status {
                 case .readyToPlay:
-                    self.isBuffering = false
                     self.errorMessage = nil
-                    self.statusNote = nil
                     let dur = observed.duration.seconds
                     if dur.isFinite && dur > 0 { self.durationMs = Int64(dur * 1000) }
                     if let track = observed.asset.tracks(withMediaType: .video).first {
@@ -514,7 +539,23 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
                         self.videoSize = CGSize(width: abs(natural.width), height: abs(natural.height))
                     }
                     self.refreshNativeTracks()
-                    if resumeMs > 2000 && !item.isLive { self.seek(toMs: resumeMs) }
+                    if resumeMs > 2000 && !item.isLive {
+                        let cm = CMTime(value: resumeMs, timescale: 1000)
+                        self.nativeCore.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                guard let self, !self.userRequestedPause, self.activePipeline == .native else { return }
+                                self.nativeCore.playImmediately(atRate: self.playbackRate)
+                                self.isPlaying = true
+                                self.isBuffering = false
+                                self.statusNote = nil
+                            }
+                        }
+                    } else if !self.userRequestedPause {
+                        self.nativeCore.playImmediately(atRate: self.playbackRate)
+                        self.isPlaying = true
+                        self.isBuffering = false
+                        self.statusNote = nil
+                    }
                     self.updateNowPlayingInfo()
                 case .failed:
                     self.isBuffering = false
@@ -534,10 +575,44 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         nativeCore.replaceCurrentItem(with: avItem)
         nativeCore.isMuted = isMuted
         nativeCore.volume = Float(min(100, volumeBoostPercent)) / 100.0
+        // Do NOT override nativeCore.rate before readyToPlay — wait for .readyToPlay -> playImmediately(atRate:)!
         nativeCore.play()
-        nativeCore.rate = playbackRate
         isPlaying = true
         isBuffering = true
+        scheduleAutoPlayWatchdog()
+    }
+
+    private func scheduleAutoPlayWatchdog() {
+        autoPlayWatchdogTask?.cancel()
+        autoPlayWatchdogTask = Task { [weak self] in
+            let delays: [UInt64] = [1_200_000_000, 1_800_000_000, 2_200_000_000]
+            for ns in delays {
+                try? await Task.sleep(nanoseconds: ns)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          !self.userRequestedPause,
+                          self.errorMessage == nil,
+                          self.currentItem != nil,
+                          self.lastTickTimeMs <= 0 else { return }
+                    if self.activePipeline == .native {
+                        if self.nativeCore.currentItem?.status == .readyToPlay {
+                            self.nativeCore.playImmediately(atRate: self.playbackRate)
+                            self.isPlaying = true
+                        } else {
+                            self.nativeCore.play()
+                        }
+                    } else {
+                        if self.universalCore.state != .error && self.universalCore.state != .stopped {
+                            self.universalCore.play()
+                            if abs(self.playbackRate - 1.0) > 0.02 {
+                                self.universalCore.rate = self.playbackRate
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Playback Controls
@@ -546,20 +621,29 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     }
 
     func play() {
+        userRequestedPause = false
         errorMessage = nil
         if activePipeline == .universal {
             universalCore.play()
-            universalCore.rate = playbackRate
+            if abs(playbackRate - 1.0) > 0.02 {
+                universalCore.rate = playbackRate
+            }
         } else {
-            nativeCore.play()
-            nativeCore.rate = playbackRate
+            if nativeCore.currentItem?.status == .readyToPlay {
+                nativeCore.playImmediately(atRate: playbackRate)
+            } else {
+                nativeCore.play()
+            }
         }
         isPlaying = true
         updateNowPlayingInfo()
     }
 
     func pause() {
+        userRequestedPause = true
         bufferingDebounceTask?.cancel()
+        autoPlayWatchdogTask?.cancel()
+        stallNudgeTask?.cancel()
         isBuffering = false
         if activePipeline == .universal {
             universalCore.pause()
@@ -572,6 +656,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     }
 
     func stop() {
+        userRequestedPause = true
         saveProgressIfNeeded(force: true)
         pendingSystemPip = false
         DashClearKeyProxy.shared.stop()
@@ -582,6 +667,8 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
 
     private func stopPlaybackOnly() {
         bufferingDebounceTask?.cancel()
+        autoPlayWatchdogTask?.cancel()
+        stallNudgeTask?.cancel()
         nativeCore.pause()
         nativeCore.replaceCurrentItem(with: nil)
         avStatusObserver = nil
@@ -873,9 +960,14 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
                 if ms != self.lastTickTimeMs {
                     self.lastTickTimeMs = ms
                     self.lastTickWallTime = Date().timeIntervalSince1970
+                    self.autoPlayWatchdogTask?.cancel()
+                    self.stallNudgeTask?.cancel()
                     if self.isBuffering && self.nativeCore.timeControlStatus == .playing {
                         self.isBuffering = false
                         self.statusNote = nil
+                    }
+                    if !self.isPlaying && !self.userRequestedPause {
+                        self.isPlaying = true
                     }
                 }
                 self.currentTimeMs = ms
@@ -894,19 +986,47 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
                 switch player.timeControlStatus {
                 case .playing:
                     self.bufferingDebounceTask?.cancel()
+                    self.stallNudgeTask?.cancel()
                     self.isBuffering = false
                     self.isPlaying = true
                     self.errorMessage = nil
                     self.statusNote = nil
                 case .waitingToPlayAtSpecifiedRate:
                     self.scheduleBufferingIndicator()
+                    self.scheduleStallNudge()
                 case .paused:
                     self.bufferingDebounceTask?.cancel()
                     self.isBuffering = false
-                    self.isPlaying = false
+                    if !self.userRequestedPause,
+                       let item = player.currentItem,
+                       item.status == .readyToPlay,
+                       self.lastTickTimeMs <= 0 {
+                        player.playImmediately(atRate: self.playbackRate)
+                        self.isPlaying = true
+                    } else {
+                        self.isPlaying = false
+                    }
                 @unknown default:
                     break
                 }
+            }
+        }
+    }
+
+    private func scheduleStallNudge() {
+        stallNudgeTask?.cancel()
+        stallNudgeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self,
+                      !self.userRequestedPause,
+                      self.activePipeline == .native,
+                      self.nativeCore.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                      let item = self.nativeCore.currentItem,
+                      item.isPlaybackLikelyToKeepUp else { return }
+                self.nativeCore.playImmediately(atRate: self.playbackRate)
+                self.isPlaying = true
             }
         }
     }
@@ -996,8 +1116,8 @@ extension MediaPlayerEngine: VLCMediaPlayerDelegate {
             case .opening:
                 self.scheduleBufferingIndicator()
             case .buffering:
-                // KEY FIX: VLC emits repeated .buffering cache ticks EVEN WHILE PLAYING!
-                // Never stick a spinner over actively advancing frames!
+                // VLC emits repeated .buffering cache ticks even while actively playing;
+                // only show the spinner if frames have actually stopped advancing.
                 let stalledFor = Date().timeIntervalSince1970 - self.lastTickWallTime
                 if !self.universalCore.isPlaying || stalledFor > 1.2 {
                     self.scheduleBufferingIndicator()
@@ -1017,7 +1137,12 @@ extension MediaPlayerEngine: VLCMediaPlayerDelegate {
             case .paused:
                 self.bufferingDebounceTask?.cancel()
                 self.isBuffering = false
-                self.isPlaying = false
+                if !self.userRequestedPause && self.lastTickTimeMs <= 0 && self.errorMessage == nil {
+                    self.universalCore.play()
+                    self.isPlaying = true
+                } else {
+                    self.isPlaying = false
+                }
                 self.updateNowPlayingInfo()
             case .ended:
                 self.bufferingDebounceTask?.cancel()
@@ -1034,6 +1159,7 @@ extension MediaPlayerEngine: VLCMediaPlayerDelegate {
                 }
             case .error:
                 self.bufferingDebounceTask?.cancel()
+                self.autoPlayWatchdogTask?.cancel()
                 self.isBuffering = false
                 self.isPlaying = false
                 if let cur = self.currentItem {
@@ -1041,6 +1167,7 @@ extension MediaPlayerEngine: VLCMediaPlayerDelegate {
                 }
             case .stopped:
                 self.bufferingDebounceTask?.cancel()
+                self.autoPlayWatchdogTask?.cancel()
                 self.isBuffering = false
                 self.isPlaying = false
             default:
@@ -1054,13 +1181,13 @@ extension MediaPlayerEngine: VLCMediaPlayerDelegate {
             guard let self, self.activePipeline == .universal else { return }
             let ms = Int64(self.universalCore.time.intValue)
             if ms >= 0 {
-                // KEY FIX: Time tick means video IS actively playing -> immediately kill spinner!
                 if ms != self.lastTickTimeMs {
                     self.lastTickTimeMs = ms
                     self.lastTickWallTime = Date().timeIntervalSince1970
                     self.bufferingDebounceTask?.cancel()
+                    self.autoPlayWatchdogTask?.cancel()
                     if self.isBuffering { self.isBuffering = false }
-                    if !self.isPlaying { self.isPlaying = true }
+                    if !self.isPlaying && !self.userRequestedPause { self.isPlaying = true }
                     if self.statusNote != nil { self.statusNote = nil }
                     if self.errorMessage != nil { self.errorMessage = nil }
                 }

@@ -359,6 +359,15 @@ enum XspfParser {
 }
 
 enum XtreamClient {
+    struct Credentials {
+        let base: String
+        let rawUser: String
+        let rawPass: String
+        var encUser: String { rawUser.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? rawUser }
+        var encPass: String { rawPass.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? rawPass }
+        var apiBase: String { "\(base)/player_api.php?username=\(encUser)&password=\(encPass)" }
+    }
+
     static func normalizeBaseURL(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if !s.lowercased().hasPrefix("http://") && !s.lowercased().hasPrefix("https://") {
@@ -368,46 +377,161 @@ enum XtreamClient {
         return s
     }
 
+    /// Accepts either bare `http://host:port` + credentials OR a pasted `get.php` / `player_api.php` URL.
+    static func resolveCredentials(source: IptvSource) -> Credentials {
+        let normalized = normalizeBaseURL(source.urlOrPath)
+        var user = source.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        var pass = source.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        var base = normalized
+
+        if let comps = URLComponents(string: normalized),
+           let scheme = comps.scheme,
+           let host = comps.host {
+            let lowerPath = comps.path.lowercased()
+            if lowerPath.contains("get.php") || lowerPath.contains("player_api.php") || lowerPath.contains("panel_api.php") {
+                let portPart = comps.port.map { ":\($0)" } ?? ""
+                base = "\(scheme)://\(host)\(portPart)"
+                if let qItems = comps.queryItems {
+                    if user.isEmpty, let u = qItems.first(where: { $0.name.lowercased() == "username" })?.value {
+                        user = u.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if pass.isEmpty, let p = qItems.first(where: { $0.name.lowercased() == "password" })?.value {
+                        pass = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+        }
+        while base.hasSuffix("/") { base.removeLast() }
+        return Credentials(base: base, rawUser: user, rawPass: pass)
+    }
+
     static func fetchAll(
         source: IptvSource,
         session: URLSession,
         preferredExt: XtreamLiveExt
     ) async throws -> [PlaylistItem] {
-        let base = normalizeBaseURL(source.urlOrPath)
-        let u = source.username.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.username
-        let p = source.password.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.password
-        let apiBase = "\(base)/player_api.php?username=\(u)&password=\(p)"
-
-        async let liveCatsTask = fetchDictArray("\(apiBase)&action=get_live_categories", session: session)
-        async let liveStreamsTask = fetchDictArray("\(apiBase)&action=get_live_streams", session: session)
-        async let vodCatsTask = fetchDictArray("\(apiBase)&action=get_vod_categories", session: session)
-        async let vodStreamsTask = fetchDictArray("\(apiBase)&action=get_vod_streams", session: session)
-        async let seriesCatsTask = fetchDictArray("\(apiBase)&action=get_series_categories", session: session)
-        async let seriesListTask = fetchDictArray("\(apiBase)&action=get_series", session: session)
-
-        let liveCats = buildCategoryMap(await liveCatsTask)
-        let vodCats = buildCategoryMap(await vodCatsTask)
-        let seriesCats = buildCategoryMap(await seriesCatsTask)
-
-        var items: [PlaylistItem] = []
+        let creds = resolveCredentials(source: source)
         let primaryExt = (preferredExt == .m3u8) ? "m3u8" : "ts"
         let altExt = (preferredExt == .m3u8) ? "ts" : "m3u8"
 
-        for row in await liveStreamsTask {
-            let sid = stringVal(row["stream_id"])
+        // Fetch sequentially with brief spacing so max_connections=1 and rate-limited panels
+        // never drop get_vod_streams or get_series!
+        let liveCatRows = await fetchJsonRows("\(creds.apiBase)&action=get_live_categories", session: session)
+        let liveCats = buildCategoryMap(liveCatRows)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+
+        let liveRows = await fetchJsonRows("\(creds.apiBase)&action=get_live_streams", session: session)
+        var items: [PlaylistItem] = parseLiveRows(liveRows, sourceId: source.id, creds: creds, cats: liveCats, primaryExt: primaryExt, altExt: altExt)
+
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        let vodItems = await fetchVodItemsInternal(sourceId: source.id, creds: creds, session: session)
+        items.append(contentsOf: vodItems)
+
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        let seriesItems = await fetchSeriesItemsInternal(sourceId: source.id, creds: creds, session: session)
+        items.append(contentsOf: seriesItems)
+
+        if items.isEmpty {
+            throw NSError(domain: "XtreamClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Server returned no channels, movies, or series. Check host, username, and password."])
+        }
+        return items
+    }
+
+    static func fetchVodItems(source: IptvSource, session: URLSession) async -> [PlaylistItem] {
+        let creds = resolveCredentials(source: source)
+        return await fetchVodItemsInternal(sourceId: source.id, creds: creds, session: session)
+    }
+
+    static func fetchSeriesItems(source: IptvSource, session: URLSession) async -> [PlaylistItem] {
+        let creds = resolveCredentials(source: source)
+        return await fetchSeriesItemsInternal(sourceId: source.id, creds: creds, session: session)
+    }
+
+    private static func fetchVodItemsInternal(sourceId: String, creds: Credentials, session: URLSession) async -> [PlaylistItem] {
+        let vodCatRows = await fetchJsonRows("\(creds.apiBase)&action=get_vod_categories", session: session)
+        let vodCats = buildCategoryMap(vodCatRows)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+
+        var vodRows = await fetchJsonRows("\(creds.apiBase)&action=get_vod_streams", session: session)
+
+        // Fallback: if panel disables or drops global get_vod_streams, fetch category-by-category!
+        if vodRows.isEmpty && !vodCatRows.isEmpty {
+            var seenIds = Set<String>()
+            var collected: [[String: Any]] = []
+            for cat in vodCatRows.prefix(40) {
+                let cid = stringVal(cat["category_id"])
+                guard !cid.isEmpty else { continue }
+                let encCid = cid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cid
+                let catRows = await fetchJsonRows("\(creds.apiBase)&action=get_vod_streams&category_id=\(encCid)", session: session)
+                for r in catRows {
+                    let sid = stringVal(r["stream_id"]).ifEmpty(stringVal(r["vod_id"])).ifEmpty(stringVal(r["id"]))
+                    if !sid.isEmpty && seenIds.insert(sid).inserted {
+                        collected.append(r)
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+            vodRows = collected
+        }
+
+        return parseVodRows(vodRows, sourceId: sourceId, creds: creds, cats: vodCats)
+    }
+
+    private static func fetchSeriesItemsInternal(sourceId: String, creds: Credentials, session: URLSession) async -> [PlaylistItem] {
+        let seriesCatRows = await fetchJsonRows("\(creds.apiBase)&action=get_series_categories", session: session)
+        let seriesCats = buildCategoryMap(seriesCatRows)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+
+        var seriesRows = await fetchJsonRows("\(creds.apiBase)&action=get_series", session: session)
+
+        // Fallback: if global get_series returns empty, fetch per category!
+        if seriesRows.isEmpty && !seriesCatRows.isEmpty {
+            var seenIds = Set<String>()
+            var collected: [[String: Any]] = []
+            for cat in seriesCatRows.prefix(40) {
+                let cid = stringVal(cat["category_id"])
+                guard !cid.isEmpty else { continue }
+                let encCid = cid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cid
+                let catRows = await fetchJsonRows("\(creds.apiBase)&action=get_series&category_id=\(encCid)", session: session)
+                for r in catRows {
+                    let sid = stringVal(r["series_id"]).ifEmpty(stringVal(r["id"]))
+                    if !sid.isEmpty && seenIds.insert(sid).inserted {
+                        collected.append(r)
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+            seriesRows = collected
+        }
+
+        return parseSeriesRows(seriesRows, sourceId: sourceId, cats: seriesCats)
+    }
+
+    private static func parseLiveRows(
+        _ rows: [[String: Any]],
+        sourceId: String,
+        creds: Credentials,
+        cats: [String: String],
+        primaryExt: String,
+        altExt: String
+    ) -> [PlaylistItem] {
+        var out: [PlaylistItem] = []
+        out.reserveCapacity(rows.count)
+        for row in rows {
+            let sid = stringVal(row["stream_id"]).ifEmpty(stringVal(row["id"]))
             guard !sid.isEmpty else { continue }
-            let name = stringVal(row["name"]).ifEmpty("Channel \(sid)")
+            let name = stringVal(row["name"]).ifEmpty(stringVal(row["title"])).ifEmpty("Channel \(sid)")
             let catId = stringVal(row["category_id"])
-            let group = liveCats[catId] ?? "Live TV"
+            let group = cats[catId] ?? "Live TV"
             let icon = stringVal(row["stream_icon"])
             let epgId = stringVal(row["epg_channel_id"])
-            items.append(
+            out.append(
                 PlaylistItem(
-                    id: "\(source.id)_live_\(sid)",
-                    sourceId: source.id,
+                    id: "\(sourceId)_live_\(sid)",
+                    sourceId: sourceId,
                     title: name,
-                    streamUrl: "\(base)/live/\(u)/\(p)/\(sid).\(primaryExt)",
-                    alternateUrl: "\(base)/live/\(u)/\(p)/\(sid).\(altExt)",
+                    streamUrl: "\(creds.base)/live/\(creds.encUser)/\(creds.encPass)/\(sid).\(primaryExt)",
+                    alternateUrl: "\(creds.base)/live/\(creds.encUser)/\(creds.encPass)/\(sid).\(altExt)",
                     group: group,
                     logoUrl: icon.isEmpty ? nil : icon,
                     kind: .live,
@@ -416,22 +540,38 @@ enum XtreamClient {
                 )
             )
         }
+        return out
+    }
 
-        for row in await vodStreamsTask {
-            let sid = stringVal(row["stream_id"])
-            guard !sid.isEmpty else { continue }
-            let name = stringVal(row["name"]).ifEmpty("Movie \(sid)")
+    private static func parseVodRows(
+        _ rows: [[String: Any]],
+        sourceId: String,
+        creds: Credentials,
+        cats: [String: String]
+    ) -> [PlaylistItem] {
+        var out: [PlaylistItem] = []
+        out.reserveCapacity(rows.count)
+        var seen = Set<String>()
+        for row in rows {
+            let sid = stringVal(row["stream_id"]).ifEmpty(stringVal(row["vod_id"])).ifEmpty(stringVal(row["id"]))
+            guard !sid.isEmpty, seen.insert(sid).inserted else { continue }
+            let name = stringVal(row["name"]).ifEmpty(stringVal(row["title"])).ifEmpty("Movie \(sid)")
             let catId = stringVal(row["category_id"])
-            let group = vodCats[catId] ?? "Movies"
+            let group = cats[catId] ?? "Movies"
             let icon = stringVal(row["stream_icon"])
-            let ext = stringVal(row["container_extension"]).ifEmpty("mp4")
+                .ifEmpty(stringVal(row["movie_image"]))
+                .ifEmpty(stringVal(row["cover"]))
+                .ifEmpty(stringVal(row["cover_big"]))
+            var ext = stringVal(row["container_extension"]).ifEmpty(stringVal(row["ext"])).lowercased()
+            if ext.hasPrefix(".") { ext.removeFirst() }
+            if ext.isEmpty || ext == "null" { ext = "mp4" }
             let rating = stringVal(row["rating"])
-            items.append(
+            out.append(
                 PlaylistItem(
-                    id: "\(source.id)_vod_\(sid)",
-                    sourceId: source.id,
+                    id: "\(sourceId)_vod_\(sid)",
+                    sourceId: sourceId,
                     title: name,
-                    streamUrl: "\(base)/movie/\(u)/\(p)/\(sid).\(ext)",
+                    streamUrl: "\(creds.base)/movie/\(creds.encUser)/\(creds.encPass)/\(sid).\(ext)",
                     group: group,
                     logoUrl: icon.isEmpty ? nil : icon,
                     kind: .movie,
@@ -440,19 +580,32 @@ enum XtreamClient {
                 )
             )
         }
+        return out
+    }
 
-        for row in await seriesListTask {
-            let sid = stringVal(row["series_id"])
-            guard !sid.isEmpty else { continue }
-            let name = stringVal(row["name"]).ifEmpty("Series \(sid)")
+    private static func parseSeriesRows(
+        _ rows: [[String: Any]],
+        sourceId: String,
+        cats: [String: String]
+    ) -> [PlaylistItem] {
+        var out: [PlaylistItem] = []
+        out.reserveCapacity(rows.count)
+        var seen = Set<String>()
+        for row in rows {
+            let sid = stringVal(row["series_id"]).ifEmpty(stringVal(row["id"]))
+            guard !sid.isEmpty, seen.insert(sid).inserted else { continue }
+            let name = stringVal(row["name"]).ifEmpty(stringVal(row["title"])).ifEmpty("Series \(sid)")
             let catId = stringVal(row["category_id"])
-            let group = seriesCats[catId] ?? "Series"
+            let group = cats[catId] ?? "Series"
             let cover = stringVal(row["cover"])
+                .ifEmpty(stringVal(row["cover_big"]))
+                .ifEmpty(stringVal(row["stream_icon"]))
+                .ifEmpty(stringVal(row["movie_image"]))
             let rating = stringVal(row["rating"])
-            items.append(
+            out.append(
                 PlaylistItem(
-                    id: "\(source.id)_ser_\(sid)",
-                    sourceId: source.id,
+                    id: "\(sourceId)_ser_\(sid)",
+                    sourceId: sourceId,
                     title: name,
                     streamUrl: "",
                     group: group,
@@ -463,52 +616,65 @@ enum XtreamClient {
                 )
             )
         }
-
-        if items.isEmpty {
-            throw NSError(domain: "XtreamClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Server returned no channels, movies, or series. Check host, username, and password."])
-        }
-        return items
+        return out
     }
 
     static func fetchSeriesEpisodes(source: IptvSource, seriesId: String, session: URLSession) async throws -> [SeriesEpisode] {
-        let base = normalizeBaseURL(source.urlOrPath)
-        let u = source.username.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.username
-        let p = source.password.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.password
-        guard let url = URL(string: "\(base)/player_api.php?username=\(u)&password=\(p)&action=get_series_info&series_id=\(seriesId)") else {
+        let creds = resolveCredentials(source: source)
+        guard let url = URL(string: "\(creds.apiBase)&action=get_series_info&series_id=\(seriesId)") else {
             return []
         }
         var req = URLRequest(url: url)
-        req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 45
+        req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/6.0)", forHTTPHeaderField: "User-Agent")
         let (data, _) = try await session.data(for: req)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let cleaned = stripLeadingJunk(data)
+        guard let root = try JSONSerialization.jsonObject(with: cleaned) as? [String: Any],
               let episodesDict = root["episodes"] as? [String: Any] else { return [] }
         var out: [SeriesEpisode] = []
         for (seasonKey, val) in episodesDict {
             let sNum = Int(seasonKey) ?? 1
-            guard let list = val as? [[String: Any]] else { continue }
+            let list: [[String: Any]]
+            if let arr = val as? [[String: Any]] {
+                list = arr
+            } else if let obj = val as? [String: Any] {
+                list = sortedDictValues(obj)
+            } else {
+                continue
+            }
             for ep in list {
                 let eid = stringVal(ep["id"])
                 guard !eid.isEmpty else { continue }
                 let eNum = Int(stringVal(ep["episode_num"])) ?? 1
-                let ext = stringVal(ep["container_extension"]).ifEmpty("mp4")
+                var ext = stringVal(ep["container_extension"]).lowercased()
+                if ext.hasPrefix(".") { ext.removeFirst() }
+                if ext.isEmpty || ext == "null" { ext = "mp4" }
                 let title = stringVal(ep["title"]).ifEmpty("S\(sNum)E\(eNum)")
                 let info = ep["info"] as? [String: Any]
                 let dur = stringVal(info?["duration"])
-                out.append(SeriesEpisode(id: eid, title: title, season: sNum, episodeNum: eNum, streamUrl: "\(base)/series/\(u)/\(p)/\(eid).\(ext)", durationLabel: dur, containerExt: ext))
+                out.append(SeriesEpisode(
+                    id: eid,
+                    title: title,
+                    season: sNum,
+                    episodeNum: eNum,
+                    streamUrl: "\(creds.base)/series/\(creds.encUser)/\(creds.encPass)/\(eid).\(ext)",
+                    durationLabel: dur,
+                    containerExt: ext
+                ))
             }
         }
         return out.sorted { ($0.season, $0.episodeNum) < ($1.season, $1.episodeNum) }
     }
 
     static func fetchAccountInfo(source: IptvSource, session: URLSession) async -> XtreamAccountInfo? {
-        let base = normalizeBaseURL(source.urlOrPath)
-        let u = source.username.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.username
-        let p = source.password.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.password
-        guard let url = URL(string: "\(base)/player_api.php?username=\(u)&password=\(p)") else { return nil }
+        let creds = resolveCredentials(source: source)
+        guard let url = URL(string: creds.apiBase) else { return nil }
         var req = URLRequest(url: url)
-        req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/4.0)", forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await session.data(for: req),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        req.timeoutInterval = 30
+        req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/6.0)", forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await session.data(for: req) else { return nil }
+        let cleaned = stripLeadingJunk(data)
+        guard let root = try? JSONSerialization.jsonObject(with: cleaned) as? [String: Any],
               let info = root["user_info"] as? [String: Any] else { return nil }
         let status = stringVal(info["status"])
         let activeCons = stringVal(info["active_cons"])
@@ -523,22 +689,103 @@ enum XtreamClient {
         return XtreamAccountInfo(status: status, expDateText: expText, activeCons: activeCons, maxConnections: maxCons)
     }
 
-    private static func fetchDictArray(_ urlStr: String, session: URLSession) async -> [[String: Any]] {
+    private static func fetchJsonRows(_ urlStr: String, session: URLSession) async -> [[String: Any]] {
         guard let url = URL(string: urlStr) else { return [] }
-        var req = URLRequest(url: url)
-        req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
-        return arr
+        let backoffs: [UInt64] = [500_000_000, 1_200_000_000]
+        for attempt in 0...2 {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 90
+            req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/6.0)", forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            do {
+                let (data, resp) = try await session.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    if http.statusCode == 429 || (500..<600).contains(http.statusCode) {
+                        if attempt < backoffs.count {
+                            try? await Task.sleep(nanoseconds: backoffs[attempt])
+                            continue
+                        }
+                        return []
+                    }
+                    guard (200..<300).contains(http.statusCode) else { return [] }
+                }
+                let cleaned = stripLeadingJunk(data)
+                guard !cleaned.isEmpty else {
+                    if attempt < backoffs.count {
+                        try? await Task.sleep(nanoseconds: backoffs[attempt])
+                        continue
+                    }
+                    return []
+                }
+                let parsed = parseRows(from: cleaned)
+                if !parsed.isEmpty { return parsed }
+                return []
+            } catch {
+                if attempt < backoffs.count {
+                    try? await Task.sleep(nanoseconds: backoffs[attempt])
+                    continue
+                }
+                return []
+            }
+        }
+        return []
+    }
+
+    private static func stripLeadingJunk(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        var start = data.startIndex
+        // Skip UTF-8 BOM
+        if data.count >= 3 && data[start] == 0xEF && data[data.index(start, offsetBy: 1)] == 0xBB && data[data.index(start, offsetBy: 2)] == 0xBF {
+            start = data.index(start, offsetBy: 3)
+        }
+        // Skip leading whitespace or PHP notices before first '[' or '{'
+        while start < data.endIndex {
+            let b = data[start]
+            if b == 0x5B || b == 0x7B { break } // '[' or '{'
+            start = data.index(after: start)
+        }
+        return start < data.endIndex ? data[start...] : Data()
+    }
+
+    private static func parseRows(from data: Data) -> [[String: Any]] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        if let arr = json as? [[String: Any]] {
+            return arr
+        }
+        if let dict = json as? [String: Any] {
+            for key in ["data", "streams", "movies", "vod", "series", "results", "categories", "items"] {
+                if let nestedArr = dict[key] as? [[String: Any]] {
+                    return nestedArr
+                }
+                if let nestedObj = dict[key] as? [String: Any] {
+                    let vals = sortedDictValues(nestedObj)
+                    if !vals.isEmpty { return vals }
+                }
+            }
+            return sortedDictValues(dict)
+        }
+        return []
+    }
+
+    private static func sortedDictValues(_ dict: [String: Any]) -> [[String: Any]] {
+        let sortedKeys = dict.keys.sorted { a, b in
+            if let ia = Int(a), let ib = Int(b) { return ia < ib }
+            return a < b
+        }
+        var out: [[String: Any]] = []
+        for k in sortedKeys {
+            if let row = dict[k] as? [String: Any] {
+                out.append(row)
+            }
+        }
+        return out
     }
 
     private static func buildCategoryMap(_ rows: [[String: Any]]) -> [String: String] {
         var map: [String: String] = [:]
         for r in rows {
-            let id = stringVal(r["category_id"])
-            let name = stringVal(r["category_name"])
+            let id = stringVal(r["category_id"]).ifEmpty(stringVal(r["id"]))
+            let name = stringVal(r["category_name"]).ifEmpty(stringVal(r["name"]))
             if !id.isEmpty && !name.isEmpty { map[id] = name }
         }
         return map

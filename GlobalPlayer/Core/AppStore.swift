@@ -782,10 +782,10 @@ final class AppStore: ObservableObject {
     }
 
     // MARK: - Proxy- & TLS-Aware URLSession
-    func makeNetworkSession() -> URLSession {
+    func makeNetworkSession(requestTimeout: TimeInterval = 25, resourceTimeout: TimeInterval = 60) -> URLSession {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 25
-        cfg.timeoutIntervalForResource = 60
+        cfg.timeoutIntervalForRequest = requestTimeout
+        cfg.timeoutIntervalForResource = resourceTimeout
         if proxyType != .off, !proxyHost.trimmingCharacters(in: .whitespaces).isEmpty,
            let port = Int(proxyPort.trimmingCharacters(in: .whitespaces)) {
             let host = proxyHost.trimmingCharacters(in: .whitespaces)
@@ -807,6 +807,10 @@ final class AppStore: ObservableObject {
             }
         }
         return URLSession(configuration: cfg, delegate: tlsDelegate, delegateQueue: nil)
+    }
+
+    func makeXtreamSession() -> URLSession {
+        makeNetworkSession(requestTimeout: 90, resourceTimeout: 180)
     }
 
     var proxyArgument: String? {

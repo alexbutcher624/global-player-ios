@@ -1,13 +1,13 @@
-# Global Player for iOS & iPadOS (v3.0.0)
+# Global Player for iOS & iPadOS (v6.0.0)
 
 Native SwiftUI media player for iPhone & iPad (`iOS 16.0+`), powered by the unified **Global Engine** — zero manual decoder switches.
 
-## What's New in v3.0.0
-- **On-Device ClearKey DASH (`.mpd`) Decryptor** (`DashClearKeyProxy.swift`): Pure-Swift local HTTP server (`Network.framework`) + ISO BMFF (`cenc` AES-128-CTR / `cbcs` AES-128-CBC) decryptor (`CommonCrypto`) transmuxing ClearKey & clear DASH streams straight to local HLS fMP4 inside the app! Supports Hex `KID:KEY`, `KID:KEY:IV`, Base64/Base64URL, W3C ClearKey JSON, and remote license URLs.
-- **Stalker / Ministra Portal (MAG250/254/270)** (`StalkerClient.swift`): Full MAC-address handshake, endpoint auto-probing, Live/VOD loading, and on-demand `create_link` stream token resolution.
-- **All IPTV Formats**: M3U/M3U8 (with quoted-comma-safe `#EXTINF` parser), Xtream Codes (`.ts` ↔ `.m3u8` auto-fallback), Stalker Portal (MAC), Raw Snippet Paste, `.pls`, `.xspf`, XMLTV EPG guide with live progress bars, and `SMB`/`FTP`/`SFTP`/`WebDAV`.
-- **Fixed Player Bugs**: Eliminated single-tap 2× speed bug (true 450ms delayed hold-to-2× that cancels on tap/drag) and eliminated stuck buffering spinner (time-tick clearing + stall debounce + `timeControlStatus`).
-- **Unified Global Engine**: Multi-step silent auto-recovery chain (primary → alternate container `.ts`↔`.m3u8` → secondary pipeline → alternate IPTV User-Agent) with zero raw VLC/AVPlayer buttons exposed.
+## What's New in v6.0.0
+- **Automatic Play Fix**: Streams now begin continuous playback immediately with `automaticallyWaitsToMinimizeStalling = true`, `playImmediately(atRate:)` on `.readyToPlay` (observing `[.initial, .new]`), `userRequestedPause` guards, and an auto-play watchdog — eliminating streams freezing on the first frame until toggling Play/Pause.
+- **Xtream Codes Movies & Series Fix**: Sequential polite API requests (preventing `max_connections = 1` drops), 90s timeout with retries (`makeXtreamSession()`), support for JSON arrays, ID-keyed dictionaries, wrapped JSON objects, UTF-8 BOM/warning stripping, `get.php` URL parsing, per-category fallback, and automatic lazy-loading when opening an empty Movies or Series tab.
+- **Movies & Series System PiP Fix**: Apple-native formats (`.mp4`, `.m4v`, `.mov`, `.m3u8`) from Xtream Movies & Series now route directly to the hardware `AVPlayer` pipeline for genuine Apple System Picture-in-Picture & Auto-PiP on minimize (plus seamless promotion from the universal pipeline if needed).
+- **ClearKey DASH (`.mpd`) On-Device Decryptor**: `DashClearKeyProxy.swift` with monotonic `<SegmentTimeline>` sequencing, full live tail preservation, proactive 1.8s refresh loop, safe `#EXT-X-START` clamping, and 40-segment LRU cache.
+- **Stalker / Ministra Portal (MAG), M3U/M3U8, PLS, XSPF, XMLTV EPG, SMB/FTP/SFTP/WebDAV**: Full IPTV support, zero-lag indexed search, cumulative double-tap seek (`-10s`/`+10s`), live video adjustments, bookmarks, and Xtream account info bar.
 
 ## Honest iOS Platform Notes
 - **ClearKey & FairPlay:** Both supported natively on-device.

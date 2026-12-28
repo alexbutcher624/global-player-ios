@@ -11,6 +11,8 @@ struct IptvView: View {
     @State private var favoritesOnly = false
     @State private var pageLimit = 120
     @State private var isLoading = false
+    @State private var isLazyLoadingKind = false
+    @State private var triedLazyFetch: Set<String> = []
     @State private var errorMsg: String? = nil
     @State private var showAddSheet = false
     @State private var showSearch = false
@@ -118,8 +120,14 @@ struct IptvView: View {
                     if !store.iptvItems.isEmpty {
                         HStack(spacing: 8) {
                             GpPillChip(title: "Live", selected: selectedKind == .live) { selectedKind = .live; selectedGroup = "All"; pageLimit = 120 }
-                            GpPillChip(title: "Movies", selected: selectedKind == .movie) { selectedKind = .movie; selectedGroup = "All"; pageLimit = 120 }
-                            GpPillChip(title: "Series", selected: selectedKind == .series) { selectedKind = .series; selectedGroup = "All"; pageLimit = 120 }
+                            GpPillChip(title: "Movies", selected: selectedKind == .movie) {
+                                selectedKind = .movie; selectedGroup = "All"; pageLimit = 120
+                                Task { await lazyLoadIfNeeded(kind: .movie) }
+                            }
+                            GpPillChip(title: "Series", selected: selectedKind == .series) {
+                                selectedKind = .series; selectedGroup = "All"; pageLimit = 120
+                                Task { await lazyLoadIfNeeded(kind: .series) }
+                            }
                             Spacer()
                             GpIconCircleButton(
                                 icon: store.iptvSortAZ ? "textformat.abc" : "line.3.horizontal",
@@ -177,10 +185,11 @@ struct IptvView: View {
                         }
                     }
 
-                    if isLoading {
+                    if isLoading || isLazyLoadingKind {
                         VStack(spacing: 12) {
                             ProgressView().tint(p.accent).scaleEffect(1.2)
-                            Text("Syncing playlist…").font(GpFont.medium(13.5)).foregroundColor(p.textSecondary)
+                            Text(isLazyLoadingKind ? "Loading \(selectedKind == .movie ? "movies" : "series")…" : "Syncing playlist…")
+                                .font(GpFont.medium(13.5)).foregroundColor(p.textSecondary)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if let err = errorMsg {
@@ -202,11 +211,23 @@ struct IptvView: View {
                             secondaryAction: { showFilePicker = true }
                         )
                     } else if displayedItems.isEmpty {
-                        EmptyStateView(
-                            icon: "rectangle.stack",
-                            title: "No Channels Here",
-                            subtitle: "Try switching category, turning off Favorites filter, or refreshing this source."
-                        )
+                        if let src = activeSource, src.type == .xtream, (selectedKind == .movie || selectedKind == .series), !favoritesOnly {
+                            EmptyStateView(
+                                icon: "film.stack",
+                                title: "No \(selectedKind == .movie ? "Movies" : "Series") Loaded Yet",
+                                subtitle: "Some Xtream servers take longer or limit parallel requests. Tap below to fetch \(selectedKind == .movie ? "Movies" : "Series") directly.",
+                                actionTitle: "Reload \(selectedKind == .movie ? "Movies" : "Series")",
+                                action: {
+                                    Task { await lazyLoadIfNeeded(kind: selectedKind, force: true) }
+                                }
+                            )
+                        } else {
+                            EmptyStateView(
+                                icon: "rectangle.stack",
+                                title: "No Channels Here",
+                                subtitle: "Try switching category, turning off Favorites filter, or refreshing this source."
+                            )
+                        }
                     } else {
                         ScrollView {
                             if store.iptvLayoutMode == .grid {
@@ -395,13 +416,42 @@ struct IptvView: View {
         }
     }
 
+    private func lazyLoadIfNeeded(kind: IptvKind, force: Bool = false) async {
+        guard kind == .movie || kind == .series,
+              let src = activeSource,
+              src.type == .xtream else { return }
+        let existingCount = store.iptvItems.filter { $0.kind == kind }.count
+        guard force || existingCount == 0 else { return }
+        let fetchKey = "\(src.id)_\(kind.rawValue)"
+        guard force || !triedLazyFetch.contains(fetchKey) else { return }
+        triedLazyFetch.insert(fetchKey)
+        isLazyLoadingKind = true
+        let session = store.makeXtreamSession()
+        let fetched: [PlaylistItem]
+        if kind == .movie {
+            fetched = await XtreamClient.fetchVodItems(source: src, session: session)
+        } else {
+            fetched = await XtreamClient.fetchSeriesItems(source: src, session: session)
+        }
+        isLazyLoadingKind = false
+        guard !fetched.isEmpty else {
+            store.showToast("No \(kind == .movie ? "movies" : "series") returned by server")
+            return
+        }
+        var merged = store.iptvItems.filter { $0.kind != kind }
+        merged.append(contentsOf: fetched)
+        store.saveIptvCache(sourceId: src.id, items: merged)
+        store.showToast("Loaded \(fetched.count) \(kind == .movie ? "movies" : "series")")
+    }
+
     private func refreshSource(_ source: IptvSource) async {
         isLoading = true
         errorMsg = nil
+        triedLazyFetch = triedLazyFetch.filter { !$0.hasPrefix("\(source.id)_") }
         do {
-            let session = store.makeNetworkSession()
             switch source.type {
             case .xtream:
+                let session = store.makeXtreamSession()
                 let items = try await XtreamClient.fetchAll(
                     source: source,
                     session: session,
@@ -411,8 +461,12 @@ struct IptvView: View {
                 if let acct = await XtreamClient.fetchAccountInfo(source: source, session: session) {
                     store.xtreamAccountInfo[source.id] = acct
                 }
-                store.showToast("Loaded \(items.count) items")
+                let liveCount = items.filter { $0.kind == .live }.count
+                let movieCount = items.filter { $0.kind == .movie }.count
+                let seriesCount = items.filter { $0.kind == .series }.count
+                store.showToast("Loaded \(liveCount) live · \(movieCount) movies · \(seriesCount) series")
             case .stalker:
+                let session = store.makeNetworkSession()
                 let (items, endpoint) = try await StalkerClient.fetchAll(source: source, session: session)
                 store.updateStalkerEndpoint(sourceId: source.id, endpoint: endpoint)
                 store.saveIptvCache(sourceId: source.id, items: items)
@@ -422,11 +476,12 @@ struct IptvView: View {
                 store.saveIptvCache(sourceId: source.id, items: res.items)
                 store.showToast("Parsed \(res.items.count) items")
             case .m3uUrl, .pls, .xspf:
+                let session = store.makeNetworkSession()
                 guard let url = URL(string: source.urlOrPath.trimmingCharacters(in: .whitespaces)) else {
                     throw NSError(domain: "IPTV", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid playlist URL."])
                 }
                 var req = URLRequest(url: url)
-                req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)", forHTTPHeaderField: "User-Agent")
+                req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/6.0)", forHTTPHeaderField: "User-Agent")
                 let (data, _) = try await session.data(for: req)
                 guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
                     throw NSError(domain: "IPTV", code: -2, userInfo: [NSLocalizedDescriptionKey: "Could not decode playlist."])
@@ -570,14 +625,17 @@ struct SeriesEpisodesSheet: View {
                 } else {
                     List(episodes) { ep in
                         Button {
+                            let cleanExt = ep.containerExt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "mp4" : ep.containerExt
                             let item = MediaItemModel(
                                 id: "ep_\(ep.id)",
                                 title: "\(series.title) · S\(ep.season)E\(ep.episodeNum)",
                                 uriString: ep.streamUrl,
                                 isVideo: true,
+                                isLive: false,
                                 isRemote: true,
                                 folderName: series.title,
-                                codecLabel: ep.containerExt.uppercased(),
+                                artworkUrl: series.logoUrl,
+                                codecLabel: cleanExt.uppercased(),
                                 sourceType: .iptv,
                                 iptvSourceId: source.id,
                                 stalkerCmd: ep.stalkerCmd
@@ -602,7 +660,7 @@ struct SeriesEpisodesSheet: View {
             .task {
                 guard let sid = series.seriesId else { isLoading = false; return }
                 do {
-                    episodes = try await XtreamClient.fetchSeriesEpisodes(source: source, seriesId: sid, session: store.makeNetworkSession())
+                    episodes = try await XtreamClient.fetchSeriesEpisodes(source: source, seriesId: sid, session: store.makeXtreamSession())
                 } catch {
                     errorMsg = error.localizedDescription
                 }
