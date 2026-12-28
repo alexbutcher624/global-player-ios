@@ -38,6 +38,7 @@ struct NativeVideoSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: NativePlayerHostView, context: Context) {
+        engine.attachNativeSurface(uiView.playerLayer)
         applyGravity(uiView.playerLayer)
     }
 

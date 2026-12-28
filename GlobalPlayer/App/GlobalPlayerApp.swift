@@ -171,14 +171,6 @@ struct RootShellView: View {
                 }
             }
 
-            // Draggable Universal Floating Mini-Video PiP Window
-            if engine.isFloatingPip && !store.isShowingVideoPlayer && engine.currentItem != nil {
-                FloatingMiniPipOverlay()
-                    .environmentObject(store)
-                    .environmentObject(engine)
-                    .zIndex(90)
-            }
-
             // Toast Overlay
             if let msg = store.toastMessage {
                 Text(msg)
@@ -194,6 +186,14 @@ struct RootShellView: View {
             }
         }
         .animation(.spring(response: 0.28), value: store.toastMessage)
+        .onAppear {
+            engine.onRestoreFromPip = {
+                if let item = engine.currentItem, item.isVideo {
+                    store.activeVideoItem = item
+                    store.isShowingVideoPlayer = true
+                }
+            }
+        }
         .fullScreenCover(isPresented: $store.isShowingVideoPlayer) {
             VideoPlayerView()
                 .environmentObject(store)
@@ -213,7 +213,6 @@ struct RootShellView: View {
         MiniPlayerBar {
             if let item = engine.currentItem {
                 if item.isVideo {
-                    engine.isFloatingPip = false
                     store.activeVideoItem = item
                     store.isShowingVideoPlayer = true
                 } else {
@@ -231,64 +230,6 @@ struct RootShellView: View {
         case .iptv: IptvView()
         case .streams: StreamsView()
         case .more: ToolsHubView()
-        }
-    }
-}
-
-struct FloatingMiniPipOverlay: View {
-    @EnvironmentObject private var store: AppStore
-    @EnvironmentObject private var engine: MediaPlayerEngine
-    @State private var offset: CGSize = .zero
-    @State private var dragStart: CGSize = .zero
-
-    var body: some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                ZStack(alignment: .topTrailing) {
-                    Group {
-                        if engine.activePipeline == .universal {
-                            UniversalVideoSurface(engine: engine)
-                        } else {
-                            NativeVideoSurface(engine: engine, zoomMode: .fit)
-                        }
-                    }
-                    .frame(width: 210, height: 120)
-                    .background(Color.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
-                    .onTapGesture {
-                        engine.isFloatingPip = false
-                        store.activeVideoItem = engine.currentItem
-                        store.isShowingVideoPlayer = true
-                    }
-
-                    HStack(spacing: 6) {
-                        Button { engine.togglePlayPause() } label: {
-                            Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 11, weight: .bold)).foregroundColor(.white)
-                                .frame(width: 26, height: 26).background(Color.black.opacity(0.65)).clipShape(Circle())
-                        }.buttonStyle(.plain)
-                        Button { engine.isFloatingPip = false; engine.stop() } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .bold)).foregroundColor(.white)
-                                .frame(width: 26, height: 26).background(Color.black.opacity(0.65)).clipShape(Circle())
-                        }.buttonStyle(.plain)
-                    }
-                    .padding(6)
-                }
-                .offset(offset)
-                .gesture(
-                    DragGesture()
-                        .onChanged { v in
-                            offset = CGSize(width: dragStart.width + v.translation.width, height: dragStart.height + v.translation.height)
-                        }
-                        .onEnded { _ in dragStart = offset }
-                )
-                .padding(.trailing, 14)
-                .padding(.bottom, 108)
-            }
         }
     }
 }

@@ -4,13 +4,16 @@ import CommonCrypto
 
 /// Pure-Swift on-device MPEG-DASH + ClearKey (CENC AES-128-CTR / CBCS AES-128-CBC)
 /// to live-refreshing local HLS fMP4 server on 127.0.0.1.
-/// v4.0.0 fixes:
-/// - Continuous live MPD manifest refresh (no more freezing after 12 segments!)
-/// - Stable segment addressing by segment number (zero sliding-window mismatches)
-/// - Decrypted LRU segment cache + automatic background prefetching of next segment
-/// - Automatic retry on transient CDN blips + HTTP Range (206) support
-/// - availabilityStartTime wall-clock calculation for duration-based live MPDs
-/// - #EXT-X-START offset for smooth live playback headroom
+///
+/// v5.0.0 root-cause fixes for ClearKey live streams stalling after a few seconds:
+/// 1. Monotonic `segmentSeqByURL` map: fixes `<SegmentTimeline>` + `$Time$` streams whose
+///    `startNumber` stays fixed at 1 — `#EXT-X-MEDIA-SEQUENCE` now ALWAYS advances cleanly!
+/// 2. Always preserves the TAIL (newest live segments) instead of breaking at 240 early entries.
+/// 3. Proactive background MPD refresh task every ~1.8s so HLS polls return instantly (0ms wait).
+/// 4. Proper `<BaseURL>` nesting (`MPD` -> `Period` -> `AdaptationSet` -> `Representation`).
+/// 5. Handles `enca` v1 audio sample entries (52-byte header) as well as v0 (36-byte).
+/// 6. 40-segment decrypted LRU cache + 2-segment lookahead prefetch + retries + HTTP Range 206.
+/// 7. Atomic paired live window keeps video & audio sequences synchronized.
 final class DashClearKeyProxy {
     static let shared = DashClearKeyProxy()
 
@@ -20,11 +23,12 @@ final class DashClearKeyProxy {
     private var activeSession: ActiveDashSession?
     private var urlSession: URLSession = .shared
     private let lock = NSLock()
+    private var refreshLoopTask: Task<Void, Never>? = nil
 
-    // Decrypted segment LRU cache (keeps last 28 segments for instant scrubbing & zero re-fetches)
     private var segmentCache: [String: Data] = [:]
     private var segmentCacheOrder: [String] = []
-    private let maxCachedSegments = 28
+    private let maxCachedSegments = 40
+    private var inflightKeys: Set<String> = []
 
     struct TrackConfig {
         let id: String
@@ -45,7 +49,8 @@ final class DashClearKeyProxy {
     struct SegmentEntry {
         let url: URL
         let durationSec: Double
-        let number: Int
+        var seq: Int // Assigned monotonically per unique URL!
+        let rawKey: String
     }
 
     struct TencInfo {
@@ -71,7 +76,9 @@ final class DashClearKeyProxy {
         var minUpdatePeriod: TimeInterval
         var cachedCleanedInit: [String: Data] = [:]
         var cachedTenc: [String: TencInfo] = [:]
-        var segmentLookup: [String: SegmentEntry] = [:] // "\(track.id)_\(seg.number)" -> entry
+        var segmentLookup: [String: SegmentEntry] = [:] // "\(track.id)_\(seg.seq)" -> entry
+        var seqByTrackAndURL: [String: [String: Int]] = [:] // track.id -> (url.absoluteString -> monotonic seq)
+        var nextSeqByTrack: [String: Int] = [:] // track.id -> next seq counter
         let licenseURL: URL?
         var isRefreshing: Bool = false
     }
@@ -83,6 +90,7 @@ final class DashClearKeyProxy {
         drmInfo: DrmInfo?,
         urlSession: URLSession
     ) async throws -> URL {
+        stop()
         self.urlSession = urlSession
         try ensureListenerStarted()
 
@@ -119,6 +127,11 @@ final class DashClearKeyProxy {
             throw NSError(domain: "DashProxy", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid DASH manifest encoding."])
         }
 
+        // If server returned an HLS playlist directly despite .mpd extension, pass through directly!
+        if mpdXML.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") {
+            return mpdURL
+        }
+
         var (videoTracks, audioTracks, isLive, psshKids, minUpdate) = DashManifestParser.parse(xml: mpdXML, baseURL: mpdURL)
 
         if let lu = licenseURL, keyMap.isEmpty, !psshKids.isEmpty {
@@ -137,14 +150,7 @@ final class DashClearKeyProxy {
         // Highest quality first!
         videoTracks.sort { ($0.height, $0.bandwidth) > ($1.height, $1.bandwidth) }
 
-        var lookup: [String: SegmentEntry] = [:]
-        for t in (videoTracks + audioTracks) {
-            for seg in t.segments {
-                lookup["\(t.id)_\(seg.number)"] = seg
-            }
-        }
-
-        let session = ActiveDashSession(
+        var session = ActiveDashSession(
             mpdURL: mpdURL,
             headers: headers,
             keyMap: keyMap,
@@ -154,16 +160,41 @@ final class DashClearKeyProxy {
             audioTracks: audioTracks,
             isLive: isLive,
             lastRefreshAt: Date().timeIntervalSince1970,
-            minUpdatePeriod: max(1.5, min(6.0, minUpdate)),
-            segmentLookup: lookup,
+            minUpdatePeriod: max(1.2, min(2.5, minUpdate)),
             licenseURL: licenseURL
         )
+
+        // Assign monotonic sequence numbers per unique segment URL!
+        for i in session.videoTracks.indices {
+            Self.assignSequences(track: &session.videoTracks[i], session: &session)
+        }
+        for i in session.audioTracks.indices {
+            Self.assignSequences(track: &session.audioTracks[i], session: &session)
+        }
 
         lock.lock()
         activeSession = session
         segmentCache.removeAll()
         segmentCacheOrder.removeAll()
+        inflightKeys.removeAll()
         lock.unlock()
+
+        // Proactively warm up init + latest segments on primary video/audio tracks!
+        if let v0 = session.videoTracks.first {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                _ = try? await self?.fetchAndCleanInit(track: v0, headers: headers)
+            }
+        }
+        if let a0 = session.audioTracks.first {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                _ = try? await self?.fetchAndCleanInit(track: a0, headers: headers)
+            }
+        }
+
+        // Start continuous background MPD refresh loop for live streams!
+        if isLive {
+            startLiveRefreshLoop()
+        }
 
         let stamp = Int(Date().timeIntervalSince1970 * 1000)
         guard let localURL = URL(string: "http://127.0.0.1:\(port)/master_\(stamp).m3u8") else {
@@ -173,19 +204,58 @@ final class DashClearKeyProxy {
     }
 
     func stop() {
+        refreshLoopTask?.cancel()
+        refreshLoopTask = nil
         lock.lock()
         activeSession = nil
         segmentCache.removeAll()
         segmentCacheOrder.removeAll()
+        inflightKeys.removeAll()
         lock.unlock()
     }
 
-    // MARK: - Live Manifest Refresh (Fixes freezing after a few seconds!)
-    private func refreshLiveManifestIfNeeded() async {
+    private static func assignSequences(track: inout TrackConfig, session: inout ActiveDashSession) {
+        var map = session.seqByTrackAndURL[track.id] ?? [:]
+        var nextSeq = session.nextSeqByTrack[track.id] ?? 1
+        for i in track.segments.indices {
+            let key = track.segments[i].rawKey
+            if let existing = map[key] {
+                track.segments[i].seq = existing
+            } else {
+                track.segments[i].seq = nextSeq
+                map[key] = nextSeq
+                nextSeq += 1
+            }
+            session.segmentLookup["\(track.id)_\(track.segments[i].seq)"] = track.segments[i]
+        }
+        // Keep map bounded without dropping active segments
+        if map.count > 400 {
+            let activeKeys = Set(track.segments.map { $0.rawKey })
+            map = map.filter { activeKeys.contains($0.key) }
+        }
+        session.seqByTrackAndURL[track.id] = map
+        session.nextSeqByTrack[track.id] = nextSeq
+        if let first = track.segments.first?.seq {
+            track.mediaSequence = max(track.mediaSequence, first)
+        }
+    }
+
+    private func startLiveRefreshLoop() {
+        refreshLoopTask?.cancel()
+        refreshLoopTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard !Task.isCancelled else { break }
+                await self?.refreshLiveManifest(force: true)
+            }
+        }
+    }
+
+    private func refreshLiveManifest(force: Bool = false) async {
         lock.lock()
         guard let session = activeSession, session.isLive else { lock.unlock(); return }
         let age = Date().timeIntervalSince1970 - session.lastRefreshAt
-        if age < session.minUpdatePeriod || session.isRefreshing {
+        if (!force && age < session.minUpdatePeriod) || session.isRefreshing {
             lock.unlock()
             return
         }
@@ -201,9 +271,8 @@ final class DashClearKeyProxy {
         }
 
         guard let mpdData = try? await fetchDataWithRetry(url: mpdURL, headers: headers, retries: 1),
-              let mpdXML = String(data: mpdData, encoding: .utf8) ?? String(data: mpdData, encoding: .isoLatin1) else {
-            return
-        }
+              let mpdXML = String(data: mpdData, encoding: .utf8) ?? String(data: mpdData, encoding: .isoLatin1),
+              !mpdXML.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else { return }
 
         let (newVideos, newAudios, _, _, minUpdate) = DashManifestParser.parse(xml: mpdXML, baseURL: mpdURL)
         guard !newVideos.isEmpty || !newAudios.isEmpty else { return }
@@ -211,33 +280,27 @@ final class DashClearKeyProxy {
         lock.lock()
         guard var current = activeSession else { lock.unlock(); return }
         current.lastRefreshAt = Date().timeIntervalSince1970
-        current.minUpdatePeriod = max(1.5, min(6.0, minUpdate))
+        current.minUpdatePeriod = max(1.2, min(2.5, minUpdate))
 
-        // Match refreshed segments to existing stable track IDs by repId!
         for nv in newVideos {
             if let idx = current.videoTracks.firstIndex(where: { $0.repId == nv.repId }) {
-                let tid = current.videoTracks[idx].id
-                current.videoTracks[idx].segments = nv.segments
-                if let firstNum = nv.segments.first?.number {
-                    current.videoTracks[idx].mediaSequence = max(current.videoTracks[idx].mediaSequence, firstNum)
-                }
-                for seg in nv.segments { current.segmentLookup["\(tid)_\(seg.number)"] = seg }
+                var merged = current.videoTracks[idx]
+                merged.segments = nv.segments
+                Self.assignSequences(track: &merged, session: &current)
+                current.videoTracks[idx] = merged
             }
         }
         for na in newAudios {
             if let idx = current.audioTracks.firstIndex(where: { $0.repId == na.repId }) {
-                let tid = current.audioTracks[idx].id
-                current.audioTracks[idx].segments = na.segments
-                if let firstNum = na.segments.first?.number {
-                    current.audioTracks[idx].mediaSequence = max(current.audioTracks[idx].mediaSequence, firstNum)
-                }
-                for seg in na.segments { current.segmentLookup["\(tid)_\(seg.number)"] = seg }
+                var merged = current.audioTracks[idx]
+                merged.segments = na.segments
+                Self.assignSequences(track: &merged, session: &current)
+                current.audioTracks[idx] = merged
             }
         }
-        // Keep lookup bounded (~600 entries)
-        if current.segmentLookup.count > 600 {
+        if current.segmentLookup.count > 800 {
             let keepKeys = Set((current.videoTracks + current.audioTracks).flatMap { t in
-                t.segments.map { "\(t.id)_\($0.number)" }
+                t.segments.map { "\(t.id)_\($0.seq)" }
             })
             current.segmentLookup = current.segmentLookup.filter { keepKeys.contains($0.key) }
         }
@@ -263,13 +326,10 @@ final class DashClearKeyProxy {
             case .failed(let err):
                 startError = err
                 readySem.signal()
-            default:
-                break
+            default: break
             }
         }
-        l.newConnectionHandler = { [weak self] conn in
-            self?.handleConnection(conn)
-        }
+        l.newConnectionHandler = { [weak self] conn in self?.handleConnection(conn) }
         l.start(queue: queue)
         listener = l
         _ = readySem.wait(timeout: .now() + 3.0)
@@ -283,17 +343,13 @@ final class DashClearKeyProxy {
         conn.start(queue: queue)
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, err in
             guard let self, let data, err == nil,
-                  let req = String(data: data, encoding: .utf8) else {
-                conn.cancel()
-                return
-            }
+                  let req = String(data: data, encoding: .utf8) else { conn.cancel(); return }
             let lines = req.components(separatedBy: "\r\n")
             guard let firstLine = lines.first else { conn.cancel(); return }
             let parts = firstLine.components(separatedBy: " ")
             guard parts.count >= 2 else { conn.cancel(); return }
             let path = parts[1].components(separatedBy: "?").first ?? parts[1]
 
-            // Parse optional Range header (AVPlayer sends Range: bytes=0-1 probes!)
             var rangeHeader: String? = nil
             for l in lines.dropFirst() {
                 if l.lowercased().hasPrefix("range:") {
@@ -301,10 +357,7 @@ final class DashClearKeyProxy {
                     break
                 }
             }
-
-            Task {
-                await self.routeRequest(path: path, rangeHeader: rangeHeader, conn: conn)
-            }
+            Task { await self.routeRequest(path: path, rangeHeader: rangeHeader, conn: conn) }
         }
     }
 
@@ -324,16 +377,14 @@ final class DashClearKeyProxy {
         }
 
         if path.hasPrefix("/track_") && path.hasSuffix(".m3u8") {
-            // Refresh live MPD before serving updated sliding window!
-            if initialSession.isLive {
-                await refreshLiveManifestIfNeeded()
-            }
+            if initialSession.isLive { await refreshLiveManifest(force: false) }
             lock.lock()
             let latest = activeSession
             lock.unlock()
             let id = String(path.dropFirst("/track_".count).dropLast(".m3u8".count))
             guard let session = latest,
-                  let track = (session.videoTracks + session.audioTracks).first(where: { $0.id == id }) else {
+                  let track = session.videoTracks.first(where: { $0.id == id })
+                    ?? session.audioTracks.first(where: { $0.id == id }) else {
                 sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), rangeHeader: nil)
                 return
             }
@@ -344,7 +395,8 @@ final class DashClearKeyProxy {
 
         if path.hasPrefix("/init_") && path.hasSuffix(".mp4") {
             let id = String(path.dropFirst("/init_".count).dropLast(".mp4".count))
-            guard let track = (initialSession.videoTracks + initialSession.audioTracks).first(where: { $0.id == id }) else {
+            guard let track = initialSession.videoTracks.first(where: { $0.id == id })
+                ?? initialSession.audioTracks.first(where: { $0.id == id }) else {
                 sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), rangeHeader: nil)
                 return
             }
@@ -364,13 +416,12 @@ final class DashClearKeyProxy {
                 return
             }
             let trackId = String(stripped[..<underIdx])
-            let segNumber = Int(stripped[stripped.index(after: underIdx)...]) ?? -1
-            let lookupKey = "\(trackId)_\(segNumber)"
+            let segSeq = Int(stripped[stripped.index(after: underIdx)...]) ?? -1
+            let lookupKey = "\(trackId)_\(segSeq)"
 
-            // Fast path: serve from decrypted cache instantly!
             if let cached = cachedSegment(lookupKey) {
                 sendResponse(conn: conn, status: "200 OK", contentType: "video/iso.segment", body: cached, rangeHeader: rangeHeader)
-                prefetchNextSegment(trackId: trackId, nextNumber: segNumber + 1)
+                prefetchNext(trackId: trackId, afterSeq: segSeq)
                 return
             }
 
@@ -382,8 +433,7 @@ final class DashClearKeyProxy {
             lock.unlock()
 
             guard let seg = segEntry, let t = track else {
-                // Attempt quick refresh in case segment number just appeared
-                if initialSession.isLive { await refreshLiveManifestIfNeeded() }
+                if initialSession.isLive { await refreshLiveManifest(force: true) }
                 lock.lock()
                 let retrySeg = activeSession?.segmentLookup[lookupKey]
                 let retryTrack = activeSession?.videoTracks.first(where: { $0.id == trackId })
@@ -407,7 +457,7 @@ final class DashClearKeyProxy {
         do {
             let decrypted = try await fetchAndDecryptSegment(lookupKey: lookupKey, seg: seg, track: track, headers: headers)
             sendResponse(conn: conn, status: "200 OK", contentType: "video/iso.segment", body: decrypted, rangeHeader: rangeHeader)
-            prefetchNextSegment(trackId: track.id, nextNumber: seg.number + 1)
+            prefetchNext(trackId: track.id, afterSeq: seg.seq)
         } catch {
             sendResponse(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data(error.localizedDescription.utf8), rangeHeader: nil)
         }
@@ -430,21 +480,32 @@ final class DashClearKeyProxy {
         return decrypted
     }
 
-    private func prefetchNextSegment(trackId: String, nextNumber: Int) {
-        let nextKey = "\(trackId)_\(nextNumber)"
-        if cachedSegment(nextKey) != nil { return }
-        lock.lock()
-        guard let session = activeSession,
-              let nextSeg = session.segmentLookup[nextKey],
-              let track = session.videoTracks.first(where: { $0.id == trackId })
-                ?? session.audioTracks.first(where: { $0.id == trackId }) else {
+    private func prefetchNext(trackId: String, afterSeq: Int) {
+        for offset in 1...2 {
+            let nextSeq = afterSeq + offset
+            let nextKey = "\(trackId)_\(nextSeq)"
+            if cachedSegment(nextKey) != nil { continue }
+            lock.lock()
+            if inflightKeys.contains(nextKey) { lock.unlock(); continue }
+            guard let session = activeSession,
+                  let nextSeg = session.segmentLookup[nextKey],
+                  let track = session.videoTracks.first(where: { $0.id == trackId })
+                    ?? session.audioTracks.first(where: { $0.id == trackId }) else {
+                lock.unlock()
+                continue
+            }
+            inflightKeys.insert(nextKey)
+            let headers = session.headers
             lock.unlock()
-            return
-        }
-        let headers = session.headers
-        lock.unlock()
-        Task.detached(priority: .utility) { [weak self] in
-            _ = try? await self?.fetchAndDecryptSegment(lookupKey: nextKey, seg: nextSeg, track: track, headers: headers)
+
+            Task.detached(priority: .utility) { [weak self] in
+                defer {
+                    self?.lock.lock()
+                    self?.inflightKeys.remove(nextKey)
+                    self?.lock.unlock()
+                }
+                _ = try? await self?.fetchAndDecryptSegment(lookupKey: nextKey, seg: nextSeg, track: track, headers: headers)
+            }
         }
     }
 
@@ -488,9 +549,7 @@ final class DashClearKeyProxy {
         let header = "HTTP/1.1 \(finalStatus)\r\nContent-Type: \(contentType)\r\nContent-Length: \(payload.count)\r\n\(extraHeaders)Access-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
         var resp = Data(header.utf8)
         resp.append(payload)
-        conn.send(content: resp, completion: .contentProcessed { _ in
-            conn.cancel()
-        })
+        conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
     }
 
     private func buildMasterPlaylist(session: ActiveDashSession) -> String {
@@ -520,24 +579,25 @@ final class DashClearKeyProxy {
     }
 
     private func buildMediaPlaylist(track: TrackConfig) -> String {
-        let target = max(2, Int(ceil(track.targetDuration)))
+        let maxSegDur = track.segments.map(\.durationSec).max() ?? track.targetDuration
+        let target = max(2, Int(ceil(maxSegDur)))
+        let mediaSeq = track.segments.first?.seq ?? track.mediaSequence
         var lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
             "#EXT-X-TARGETDURATION:\(target)",
-            "#EXT-X-MEDIA-SEQUENCE:\(track.segments.first?.number ?? track.mediaSequence)",
+            "#EXT-X-MEDIA-SEQUENCE:\(mediaSeq)",
             "#EXT-X-MAP:URI=\"/init_\(track.id).mp4\""
         ]
         if track.isLive {
-            // Give AVPlayer healthy headroom behind live edge so playback never stutters!
-            let startOffset = min(10.0, max(4.0, track.targetDuration * 2.5))
+            let startOffset = min(12.0, max(4.0, maxSegDur * 2.5))
             lines.append(String(format: "#EXT-X-START:TIME-OFFSET=-%.1f,PRECISE=NO", startOffset))
         } else {
             lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
         }
         for seg in track.segments {
             lines.append(String(format: "#EXTINF:%.3f,", max(0.5, seg.durationSec)))
-            lines.append("/seg_\(track.id)_\(seg.number).m4s")
+            lines.append("/seg_\(track.id)_\(seg.seq).m4s")
         }
         if !track.isLive { lines.append("#EXT-X-ENDLIST") }
         return lines.joined(separator: "\n") + "\n"
@@ -583,14 +643,14 @@ final class DashClearKeyProxy {
         for attempt in 0...retries {
             do {
                 var req = URLRequest(url: url)
-                req.timeoutInterval = 14
-                req.setValue(headers["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/4.0)", forHTTPHeaderField: "User-Agent")
+                req.timeoutInterval = 12
+                req.setValue(headers["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/5.0)", forHTTPHeaderField: "User-Agent")
                 for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
                 let (data, resp) = try await urlSession.data(for: req)
                 if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                     lastError = NSError(domain: "DashProxy", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
-                    if attempt < retries && http.statusCode >= 500 {
-                        try? await Task.sleep(nanoseconds: 300_000_000)
+                    if attempt < retries && (http.statusCode >= 500 || http.statusCode == 429) {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
                         continue
                     }
                     throw lastError
@@ -598,9 +658,7 @@ final class DashClearKeyProxy {
                 return data
             } catch {
                 lastError = error
-                if attempt < retries {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                }
+                if attempt < retries { try? await Task.sleep(nanoseconds: 220_000_000) }
             }
         }
         throw lastError
@@ -636,7 +694,7 @@ final class DashClearKeyProxy {
     }
 }
 
-// MARK: - ISO BMFF (fMP4) ClearKey Decryptor (cenc CTR & cbcs CBC)
+// MARK: - ISO BMFF (fMP4) ClearKey Decryptor (cenc CTR & cbcs CBC + enca v0/v1!)
 enum Mp4ClearKeyDecryptor {
     private static let containerBoxes: Set<String> = ["moov", "trak", "mdia", "minf", "stbl", "moof", "traf", "mvex"]
 
@@ -672,7 +730,15 @@ enum Mp4ClearKeyDecryptor {
                     let eSize = Int(readU32(b, eOff))
                     let eType = readFourCC(b, eOff + 4)
                     guard eSize >= 8 && eOff + eSize <= offset + boxSize - innerRemoved else { break }
-                    let headerLen = (eType == "encv") ? 86 : ((eType == "enca") ? 36 : 0)
+                    let headerLen: Int
+                    if eType == "encv" {
+                        headerLen = 86
+                    } else if eType == "enca" {
+                        let audioVersion = (eOff + 18 <= b.count) ? Int(readU16(b, eOff + 16)) : 0
+                        headerLen = audioVersion == 1 ? 52 : 36
+                    } else {
+                        headerLen = 0
+                    }
                     if headerLen > 0 && eOff + headerLen < eOff + eSize {
                         var localTenc: DashClearKeyProxy.TencInfo? = nil
                         var origCodec: String? = nil
@@ -973,13 +1039,16 @@ enum Mp4ClearKeyDecryptor {
     }
 }
 
-// MARK: - DASH (.mpd) XML Parser with availabilityStartTime & minimumUpdatePeriod
+// MARK: - DASH (.mpd) Parser (nested BaseURLs, full SegmentTimeline tail, availabilityStartTime!)
 final class DashManifestParser: NSObject, XMLParserDelegate {
-    private let baseURL: URL
-    private var mpdBaseURL: String = ""
+    private let mpdURL: URL
+    private var mpdBaseURL: String
+    private var periodBaseURL: String = ""
+    private var adaptBaseURL: String = ""
+    private var repBaseURL: String = ""
     private var isLive = false
     private var availabilityStart: TimeInterval = 0
-    private var minUpdatePeriod: TimeInterval = 2.5
+    private var minUpdatePeriod: TimeInterval = 2.0
     private var videoTracks: [DashClearKeyProxy.TrackConfig] = []
     private var audioTracks: [DashClearKeyProxy.TrackConfig] = []
     private var defaultKids: Set<String> = []
@@ -1005,19 +1074,21 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
     private var curRepDuration: Double = 0
     private var curRepStartNum: Int = 0
     private var curRepTimeline: [(Int64, Int64, Int)] = []
-    private var inRep = false
+
+    private var inPeriod = false
     private var inAdapt = false
+    private var inRep = false
     private var inBaseURL = false
     private var baseURLBuffer = ""
 
     private init(baseURL: URL) {
-        self.baseURL = baseURL
-        self.mpdBaseURL = baseURL.deletingLastPathComponent().absoluteString
-        if !self.mpdBaseURL.hasSuffix("/") { self.mpdBaseURL += "/" }
+        self.mpdURL = baseURL
+        let root = baseURL.deletingLastPathComponent().absoluteString
+        self.mpdBaseURL = root.hasSuffix("/") ? root : "\(root)/"
     }
 
     static func parse(xml: String, baseURL: URL) -> ([DashClearKeyProxy.TrackConfig], [DashClearKeyProxy.TrackConfig], Bool, [String], TimeInterval) {
-        guard let data = xml.data(using: .utf8) else { return ([], [], false, [], 2.5) }
+        guard let data = xml.data(using: .utf8) else { return ([], [], false, [], 2.0) }
         let p = DashManifestParser(baseURL: baseURL)
         let xmlParser = XMLParser(data: data)
         xmlParser.delegate = p
@@ -1039,8 +1110,12 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
                 }
             }
             if let mup = attrs["minimumUpdatePeriod"] {
-                minUpdatePeriod = parseIsoDuration(mup) ?? 2.5
+                minUpdatePeriod = parseIsoDuration(mup) ?? 2.0
+                if attrs["type"] == nil { isLive = true }
             }
+        case "Period":
+            inPeriod = true
+            periodBaseURL = ""
         case "BaseURL":
             inBaseURL = true
             baseURLBuffer = ""
@@ -1051,12 +1126,14 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
             }
         case "AdaptationSet":
             inAdapt = true
+            adaptBaseURL = ""
             curContentType = (attrs["contentType"] ?? "").lowercased()
             curMime = (attrs["mimeType"] ?? "").lowercased()
             curLang = attrs["lang"] ?? ""
             curAdaptInit = ""; curAdaptMedia = ""; curAdaptTimescale = 1; curAdaptDuration = 0; curAdaptStartNum = 1; curAdaptTimeline = []
         case "Representation":
             inRep = true
+            repBaseURL = ""
             curRepId = attrs["id"] ?? UUID().uuidString.prefix(6).description
             curWidth = Int(attrs["width"] ?? "") ?? 0
             curHeight = Int(attrs["height"] ?? "") ?? 0
@@ -1100,20 +1177,39 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         if elementName == "BaseURL" {
             inBaseURL = false
-            let trimmed = baseURLBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !inAdapt && !inRep && !trimmed.isEmpty {
-                if trimmed.lowercased().hasPrefix("http") {
-                    mpdBaseURL = trimmed.hasSuffix("/") ? trimmed : "\(trimmed)/"
-                } else if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL.absoluteString {
-                    mpdBaseURL = resolved.hasSuffix("/") ? resolved : "\(resolved)/"
-                }
-            }
+            let raw = baseURLBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return }
+            if inRep { repBaseURL = mergeBase(raw, onto: adaptBaseURL.isEmpty ? (periodBaseURL.isEmpty ? mpdBaseURL : periodBaseURL) : adaptBaseURL) }
+            else if inAdapt { adaptBaseURL = mergeBase(raw, onto: periodBaseURL.isEmpty ? mpdBaseURL : periodBaseURL) }
+            else if inPeriod { periodBaseURL = mergeBase(raw, onto: mpdBaseURL) }
+            else { mpdBaseURL = mergeBase(raw, onto: mpdURL.deletingLastPathComponent().absoluteString + "/") }
         } else if elementName == "Representation" {
             buildTrack()
             inRep = false
         } else if elementName == "AdaptationSet" {
             inAdapt = false
+        } else if elementName == "Period" {
+            inPeriod = false
         }
+    }
+
+    private func mergeBase(_ child: String, onto parent: String) -> String {
+        let absStr: String
+        if child.lowercased().hasPrefix("http://") || child.lowercased().hasPrefix("https://") {
+            absStr = child
+        } else if let pUrl = URL(string: parent), let resolved = URL(string: child, relativeTo: pUrl)?.absoluteURL.absoluteString {
+            absStr = resolved
+        } else {
+            absStr = child
+        }
+        return absStr.hasSuffix("/") ? absStr : "\(absStr)/"
+    }
+
+    private func effectiveBaseURL() -> String {
+        if !repBaseURL.isEmpty { return repBaseURL }
+        if !adaptBaseURL.isEmpty { return adaptBaseURL }
+        if !periodBaseURL.isEmpty { return periodBaseURL }
+        return mpdBaseURL
     }
 
     private func buildTrack() {
@@ -1129,54 +1225,54 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
         let startNum = curRepStartNum > 0 ? curRepStartNum : curAdaptStartNum
         let timeline = curRepTimeline.isEmpty ? curAdaptTimeline : curRepTimeline
         let segDur = curRepDuration > 0 ? curRepDuration : curAdaptDuration
+        let baseStr = effectiveBaseURL()
 
         let initResolved = resolveTemplate(initTpl, repId: curRepId, bandwidth: curBandwidth, number: startNum, time: 0)
-        guard let initURL = resolveURL(initResolved) else { return }
+        guard let initURL = resolveURL(initResolved, baseStr: baseStr) else { return }
 
-        var segments: [DashClearKeyProxy.SegmentEntry] = []
+        var allSegments: [DashClearKeyProxy.SegmentEntry] = []
         var avgDur = 4.0
 
         if !timeline.isEmpty {
+            // Expand full timeline WITHOUT throwing away the tail (newest live segments!)
             var curTime: Int64 = 0
             var num = startNum
             for (t, d, r) in timeline {
                 if t >= 0 { curTime = t }
-                let repeats = max(0, min(r, 150))
+                guard d > 0 else { continue }
                 let durSec = Double(d) / timescale
                 if durSec > 0 { avgDur = durSec }
+                let repeats = max(0, min(r, 600))
                 for _ in 0...repeats {
                     let sPath = resolveTemplate(mediaTpl, repId: curRepId, bandwidth: curBandwidth, number: num, time: curTime)
-                    if let u = resolveURL(sPath) {
-                        segments.append(DashClearKeyProxy.SegmentEntry(url: u, durationSec: durSec, number: num))
+                    if let u = resolveURL(sPath, baseStr: baseStr) {
+                        allSegments.append(DashClearKeyProxy.SegmentEntry(url: u, durationSec: durSec, seq: num, rawKey: u.absoluteString))
                     }
                     curTime += d
                     num += 1
-                    if segments.count >= 240 { break }
                 }
-                if segments.count >= 240 { break }
             }
         } else if segDur > 0 {
             let durSec = segDur / timescale
             avgDur = durSec
             var effectiveStart = startNum
             if isLive && availabilityStart > 0 {
-                // Compute CURRENT live segment index from wall clock!
                 let elapsed = max(0, Date().timeIntervalSince1970 - availabilityStart)
                 let liveEdgeNum = startNum + Int(floor(elapsed / durSec))
-                effectiveStart = max(startNum, liveEdgeNum - 8)
+                effectiveStart = max(startNum, liveEdgeNum - 10)
             }
             let count = isLive ? 10 : 80
             for i in 0..<count {
                 let num = effectiveStart + i
                 let sPath = resolveTemplate(mediaTpl, repId: curRepId, bandwidth: curBandwidth, number: num, time: Int64(Double(num) * segDur))
-                if let u = resolveURL(sPath) {
-                    segments.append(DashClearKeyProxy.SegmentEntry(url: u, durationSec: durSec, number: num))
+                if let u = resolveURL(sPath, baseStr: baseStr) {
+                    allSegments.append(DashClearKeyProxy.SegmentEntry(url: u, durationSec: durSec, seq: num, rawKey: u.absoluteString))
                 }
             }
         }
 
-        guard !segments.isEmpty else { return }
-        let finalSegs = isLive ? Array(segments.suffix(12)) : segments
+        guard !allSegments.isEmpty else { return }
+        let finalSegs = isLive ? Array(allSegments.suffix(10)) : allSegments
         let safeId = curRepId.replacingOccurrences(of: "[^a-zA-Z0-9]", with: "_", options: .regularExpression)
         let track = DashClearKeyProxy.TrackConfig(
             id: "\(isVideo ? "v" : "a")_\(safeId)_\(videoTracks.count + audioTracks.count)",
@@ -1191,7 +1287,7 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
             segments: finalSegs,
             isLive: isLive,
             targetDuration: avgDur,
-            mediaSequence: finalSegs.first?.number ?? startNum
+            mediaSequence: 1
         )
         if isVideo { videoTracks.append(track) } else { audioTracks.append(track) }
     }
@@ -1222,10 +1318,10 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
         return s
     }
 
-    private func resolveURL(_ str: String) -> URL? {
+    private func resolveURL(_ str: String, baseStr: String) -> URL? {
         if str.lowercased().hasPrefix("http://") || str.lowercased().hasPrefix("https://") { return URL(string: str) }
-        if let base = URL(string: mpdBaseURL) { return URL(string: str, relativeTo: base)?.absoluteURL }
-        return URL(string: str, relativeTo: baseURL)?.absoluteURL
+        if let base = URL(string: baseStr) { return URL(string: str, relativeTo: base)?.absoluteURL }
+        return URL(string: str, relativeTo: mpdURL)?.absoluteURL
     }
 }
 

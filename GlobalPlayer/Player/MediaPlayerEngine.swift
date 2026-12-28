@@ -57,11 +57,16 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     @Published var abEndMs: Int64? = nil
     @Published var sleepRemainingSec: Int = 0
 
-    // Picture-in-Picture (System PiP + Universal In-App Floating Mini-Video!)
+    // Picture-in-Picture (100% REAL Apple System PiP!)
     @Published var isPipActive: Bool = false
     @Published var isFloatingPip: Bool = false
     @Published var canStartPip: Bool = false
     @Published var sleepAtEndOfMedia: Bool = false
+    private var desiredAutoPip: Bool = true
+    private var pendingSystemPip: Bool = false
+    private var pipPossibleObserver: NSKeyValueObservation?
+    private weak var lastStoreRef: AppStore?
+    var onRestoreFromPip: (() -> Void)?
 
     // Live Video Adjustments (Contrast, Brightness, Saturation, Gamma, Hue)
     @Published var videoContrast: Float = 1.0
@@ -153,44 +158,84 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     func attachNativeSurface(_ layer: AVPlayerLayer) {
         layer.player = nativeCore
         if AVPictureInPictureController.isPictureInPictureSupported() {
-            let controller = AVPictureInPictureController(playerLayer: layer)
-            controller?.delegate = self
-            pipController = controller
-            canStartPip = true
+            // Only recreate if playerLayer changed so active PiP isn't torn down!
+            if pipController?.playerLayer !== layer {
+                pipPossibleObserver = nil
+                let controller = AVPictureInPictureController(playerLayer: layer)
+                controller?.delegate = self
+                if #available(iOS 14.2, *) {
+                    controller?.canStartPictureInPictureAutomaticallyFromInline = desiredAutoPip
+                }
+                pipController = controller
+                pipPossibleObserver = controller?.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] pip, _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.canStartPip = pip.isPictureInPicturePossible
+                        if pip.isPictureInPicturePossible && self.pendingSystemPip {
+                            self.pendingSystemPip = false
+                            pip.startPictureInPicture()
+                        }
+                    }
+                }
+            } else if #available(iOS 14.2, *) {
+                pipController?.canStartPictureInPictureAutomaticallyFromInline = desiredAutoPip
+            }
         } else {
             canStartPip = false
         }
     }
 
     func startPip(store: AppStore? = nil) {
-        if activePipeline == .native, let pip = pipController, pip.isPictureInPicturePossible {
-            pip.startPictureInPicture()
-            return
-        }
-        // If current stream is an Xtream/IPTV live channel with an .m3u8 alternate, promote to native for true Apple PiP!
-        if activePipeline == .universal,
-           let item = currentItem,
-           let alt = item.alternateUriString,
-           alt.lowercased().contains(".m3u8"),
-           let altUrl = URL(string: alt) {
-            onToast?("Enabling Picture-in-Picture…")
-            activePipeline = .native
-            universalCore.stop()
-            startNative(item: item, url: altUrl, resumeMs: item.isLive ? 0 : currentTimeMs, userAgent: nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                if let pip = self?.pipController, pip.isPictureInPicturePossible {
-                    pip.startPictureInPicture()
-                } else {
-                    self?.isFloatingPip = true
-                    store?.isShowingVideoPlayer = false
+        if let store { lastStoreRef = store }
+        configureAudioSession()
+
+        // Case 1: Native pipeline ready -> start REAL Apple System PiP immediately!
+        if activePipeline == .native {
+            if let pip = pipController, pip.isPictureInPicturePossible {
+                pendingSystemPip = false
+                pip.startPictureInPicture()
+                return
+            }
+            // Stream still warming up -> start real Apple System PiP automatically the instant frames render!
+            pendingSystemPip = true
+            onToast?("Starting Picture-in-Picture…")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                if self?.pendingSystemPip == true {
+                    self?.pendingSystemPip = false
+                    self?.onToast?("PiP unavailable for this stream yet — try again once video plays.")
                 }
             }
             return
         }
-        // Universal fallback: draggable in-app floating Mini-Video PiP works for EVERY format!
-        isFloatingPip = true
-        store?.isShowingVideoPlayer = false
-        onToast?("Mini PiP enabled — drag to move")
+
+        // Case 2: Currently on universal core -> seamlessly promote .m3u8 OR live .ts (via LocalLiveTsProxy) to native for REAL Apple System PiP!
+        guard let item = currentItem else { return }
+        if let alt = item.alternateUriString, alt.lowercased().contains(".m3u8"), let altUrl = URL(string: alt) {
+            pendingSystemPip = true
+            onToast?("Preparing Picture-in-Picture…")
+            activePipeline = .native
+            universalCore.stop()
+            startNative(item: item, url: altUrl, resumeMs: item.isLive ? 0 : currentTimeMs, userAgent: nil)
+            return
+        }
+        if item.isLive, let rawUrl = currentResolvedURL, rawUrl.scheme?.lowercased().hasPrefix("http") == true,
+           let st = store ?? lastStoreRef {
+            pendingSystemPip = true
+            onToast?("Preparing Picture-in-Picture…")
+            Task {
+                do {
+                    let localHLS = try await LocalLiveTsProxy.shared.start(sourceURL: rawUrl, headers: item.httpHeaders, urlSession: st.makeNetworkSession())
+                    self.activePipeline = .native
+                    self.universalCore.stop()
+                    self.startNative(item: item, url: localHLS, resumeMs: 0, userAgent: nil)
+                } catch {
+                    self.pendingSystemPip = false
+                    self.onToast?("System PiP is not supported for this codec/protocol on iOS.")
+                }
+            }
+            return
+        }
+        onToast?("System PiP requires an Apple-compatible stream (MP4/MOV/HLS/TS/DASH).")
     }
 
     func applyVideoAdjustments() {
@@ -219,6 +264,7 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     }
 
     func setPipAutoEnter(_ enabled: Bool) {
+        desiredAutoPip = enabled
         if #available(iOS 14.2, *) {
             pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled
         }
@@ -252,6 +298,8 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     ) {
         stopPlaybackOnly()
         bufferingDebounceTask?.cancel()
+        pendingSystemPip = false
+        lastStoreRef = store
         errorMessage = nil
         statusNote = "Connecting…"
         isBuffering = true
@@ -279,18 +327,17 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         currentAttemptResumeMs = resumeMs
         retryQueue = []
         DashClearKeyProxy.shared.stop()
+        LocalLiveTsProxy.shared.stop()
 
         Task {
-            // Step 1: Resolve Stalker create_link or PHAsset or local URL
             guard var resolvedURL = await store.resolvePlayableURL(for: item) else {
                 self.isBuffering = false
                 self.errorMessage = "Could not open this media source."
                 return
             }
 
-            // Step 2: Intercept MPEG-DASH (.mpd) or ClearKey streams -> in-app on-device proxy!
             let lowerStr = resolvedURL.absoluteString.lowercased()
-            let isDashOrClearKey = lowerStr.contains(".mpd") || item.drmInfo?.scheme == .clearkey
+            let isDashOrClearKey = lowerStr.contains(".mpd") || lowerStr.contains("/mpd") || lowerStr.contains("format=mpd") || item.drmInfo?.scheme == .clearkey
             if isDashOrClearKey && !resolvedURL.isFileURL {
                 self.statusNote = item.drmInfo?.scheme == .clearkey ? "Preparing ClearKey stream…" : "Preparing DASH stream…"
                 do {
@@ -304,14 +351,13 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
                     self.streamSummary = item.drmInfo?.scheme == .clearkey ? "Global Engine · ClearKey" : "Global Engine · DASH"
                     self.currentResolvedURL = resolvedURL
                     self.retryQueue = [
-                        RetryAttempt(url: resolvedURL, pipeline: .universal, userAgent: "GlobalPlayer/3.0", label: "Fallback pipeline")
+                        RetryAttempt(url: resolvedURL, pipeline: .universal, userAgent: "GlobalPlayer/5.0", label: "Fallback pipeline")
                     ]
                     self.activePipeline = .native
                     self.startNative(item: item, url: resolvedURL, resumeMs: resumeMs, userAgent: nil)
                     self.updateNowPlayingInfo()
                     return
                 } catch {
-                    // Fall through to universal core so non-standard DASH variants still get attempted!
                     self.statusNote = "Trying alternate stream path…"
                 }
             }
@@ -450,7 +496,8 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         } else {
             avItem = AVPlayerItem(url: url)
         }
-        avItem.preferredForwardBufferDuration = Double(max(2, networkCachingMs / 500))
+        avItem.preferredForwardBufferDuration = item.isLive ? 6.0 : 5.0
+        nativeCore.automaticallyWaitsToMinimizeStalling = !item.isLive
 
         avStatusObserver = avItem.observe(\.status, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor [weak self] in
@@ -526,7 +573,9 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
 
     func stop() {
         saveProgressIfNeeded(force: true)
+        pendingSystemPip = false
         DashClearKeyProxy.shared.stop()
+        LocalLiveTsProxy.shared.stop()
         stopPlaybackOnly()
         currentItem = nil
     }
@@ -1035,9 +1084,25 @@ extension MediaPlayerEngine: VLCMediaPlayerDelegate {
 
 extension MediaPlayerEngine: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in self.isPipActive = true }
+        Task { @MainActor in
+            self.isPipActive = true
+            self.pendingSystemPip = false
+        }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in self.isPipActive = false }
+    }
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        Task { @MainActor in
+            self.isPipActive = false
+            self.pendingSystemPip = false
+            self.onToast?("PiP failed to start for this stream.")
+        }
+    }
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        Task { @MainActor in
+            self.onRestoreFromPip?()
+            completionHandler(true)
+        }
     }
 }
