@@ -729,15 +729,18 @@ final class AppStore: ObservableObject {
             let host = proxyHost.trimmingCharacters(in: .whitespaces)
             if proxyType == .http {
                 cfg.connectionProxyDictionary = [
-                    kCFNetworkProxiesHTTPEnable: true,
+                    kCFNetworkProxiesHTTPEnable: 1,
                     kCFNetworkProxiesHTTPProxy: host,
-                    kCFNetworkProxiesHTTPPort: port
+                    kCFNetworkProxiesHTTPPort: port,
+                    "HTTPSEnable": 1,
+                    "HTTPSProxy": host,
+                    "HTTPSPort": port
                 ]
             } else if proxyType == .socks5 {
                 cfg.connectionProxyDictionary = [
-                    kCFNetworkProxiesSOCKSEnable: true,
-                    kCFNetworkProxiesSOCKSProxy: host,
-                    kCFNetworkProxiesSOCKSPort: port
+                    "SOCKSEnable": 1,
+                    "SOCKSProxy": host,
+                    "SOCKSPort": port
                 ]
             }
         }

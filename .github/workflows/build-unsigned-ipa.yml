@@ -16,7 +16,15 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          curl -sSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o xcodegen.zip
+          unzip -q xcodegen.zip
+          chmod +x xcodegen/bin/xcodegen
+          sudo mkdir -p /usr/local/bin /usr/local/share
+          sudo cp xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo cp -R xcodegen/share/xcodegen /usr/local/share/xcodegen
+          rm -rf xcodegen xcodegen.zip
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate
