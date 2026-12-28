@@ -166,10 +166,14 @@ final class DashClearKeyProxy {
 
         // Assign monotonic sequence numbers per unique segment URL!
         for i in session.videoTracks.indices {
-            Self.assignSequences(track: &session.videoTracks[i], session: &session)
+            var track = session.videoTracks[i]
+            Self.assignSequences(track: &track, session: &session)
+            session.videoTracks[i] = track
         }
         for i in session.audioTracks.indices {
-            Self.assignSequences(track: &session.audioTracks[i], session: &session)
+            var track = session.audioTracks[i]
+            Self.assignSequences(track: &track, session: &session)
+            session.audioTracks[i] = track
         }
 
         lock.lock()
