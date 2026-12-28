@@ -16,6 +16,37 @@ struct MediaTrackOption: Identifiable, Hashable {
     let name: String
 }
 
+struct StreamQualityOption: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let width: Int
+    let height: Int
+    let bandwidth: Double // bits/sec; 0 = uncapped (Auto / Highest)
+    let isAuto: Bool
+    var badgeLabel: String {
+        if isAuto { return "Auto" }
+        if height >= 2160 { return "4K" }
+        if height > 0 { return "\(height)p" }
+        if bandwidth > 0 { return String(format: "%.1fM", bandwidth / 1_000_000) }
+        return "HD"
+    }
+    static let autoHighest = StreamQualityOption(
+        id: "auto",
+        label: "Auto (Highest)",
+        width: 0,
+        height: 0,
+        bandwidth: 0,
+        isAuto: true
+    )
+    static let fallbackTiers: [StreamQualityOption] = [
+        .autoHighest,
+        StreamQualityOption(id: "cap_1080", label: "Full HD · 1080p", width: 1920, height: 1080, bandwidth: 6_000_000, isAuto: false),
+        StreamQualityOption(id: "cap_720", label: "HD · 720p", width: 1280, height: 720, bandwidth: 3_000_000, isAuto: false),
+        StreamQualityOption(id: "cap_480", label: "SD · 480p", width: 854, height: 480, bandwidth: 1_200_000, isAuto: false),
+        StreamQualityOption(id: "cap_360", label: "Data Saver · 360p", width: 640, height: 360, bandwidth: 650_000, isAuto: false)
+    ]
+}
+
 /// Unified **Global Engine**:
 /// Silently picks the optimal pipeline, decrypts MPEG-DASH ClearKey streams on-device
 /// via `DashClearKeyProxy`, resolves Stalker Portal `create_link` tokens on-demand,
@@ -37,13 +68,17 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     @Published var drmDiagnostic: DrmInfo? = nil
     @Published var streamSummary: String = "Ready"
 
-    // Tracks
+    // Tracks & Quality Selection
     @Published var audioTracks: [MediaTrackOption] = []
     @Published var subtitleTracks: [MediaTrackOption] = []
     @Published var videoTracks: [MediaTrackOption] = []
     @Published var selectedAudioTrackId: Int32 = -1
     @Published var selectedSubtitleTrackId: Int32 = -1
     @Published var selectedVideoTrackId: Int32 = -1
+    @Published var qualityOptions: [StreamQualityOption] = []
+    @Published var selectedQualityId: String = "auto"
+    @Published var activeQualityLabel: String = "Auto"
+    private var qualityFetchTask: Task<Void, Never>? = nil
 
     // External SRT/VTT overlay cues
     @Published var externalCues: [SubtitleCue] = []
@@ -341,6 +376,11 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         audioTracks = []
         subtitleTracks = []
         videoTracks = []
+        qualityFetchTask?.cancel()
+        qualityFetchTask = nil
+        qualityOptions = item.isRemote ? StreamQualityOption.fallbackTiers : []
+        selectedQualityId = "auto"
+        activeQualityLabel = "Auto"
         videoSize = .zero
         lastKnownTitle = item.title
         durationMs = item.durationMs
@@ -524,7 +564,16 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
             avItem = AVPlayerItem(url: url)
         }
         avItem.preferredForwardBufferDuration = item.isLive ? 3.0 : 5.0
+        // Highest quality by default (uncapped resolution & bitrate)
+        avItem.preferredPeakBitRate = 0
+        if #available(iOS 15.0, *) {
+            avItem.preferredMaximumResolution = .zero
+        }
         nativeCore.automaticallyWaitsToMinimizeStalling = true
+
+        if url.scheme?.lowercased().hasPrefix("http") == true {
+            discoverQualityOptions(from: url, headers: hdrs, isRemote: item.isRemote)
+        }
 
         avStatusObserver = avItem.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
             Task { @MainActor [weak self] in
@@ -814,6 +863,143 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     func selectVideoTrack(_ id: Int32) {
         selectedVideoTrackId = id
         if activePipeline == .universal { universalCore.currentVideoTrackIndex = id }
+    }
+
+    func selectQuality(_ option: StreamQualityOption) {
+        selectedQualityId = option.id
+        activeQualityLabel = option.badgeLabel
+        if activePipeline == .native {
+            if let avItem = nativeCore.currentItem {
+                avItem.preferredPeakBitRate = option.bandwidth
+                if #available(iOS 15.0, *) {
+                    avItem.preferredMaximumResolution = (option.width > 0 && option.height > 0)
+                        ? CGSize(width: option.width, height: option.height)
+                        : .zero
+                }
+            }
+            onToast?("Quality: \(option.label)")
+            return
+        }
+        // Universal pipeline: if an HLS .m3u8 alternate URL exists, promote to native for adaptive quality selection!
+        if let item = currentItem,
+           let alt = item.alternateUriString,
+           alt.lowercased().contains(".m3u8"),
+           let altUrl = URL(string: alt) {
+            let resumeAt = item.isLive ? 0 : currentTimeMs
+            userRequestedPause = false
+            activePipeline = .native
+            universalCore.stop()
+            startNative(item: item, url: altUrl, resumeMs: resumeAt, userAgent: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                self.selectedQualityId = option.id
+                self.activeQualityLabel = option.badgeLabel
+                if let avItem = self.nativeCore.currentItem {
+                    avItem.preferredPeakBitRate = option.bandwidth
+                    if #available(iOS 15.0, *) {
+                        avItem.preferredMaximumResolution = (option.width > 0 && option.height > 0)
+                            ? CGSize(width: option.width, height: option.height)
+                            : .zero
+                    }
+                }
+            }
+            onToast?("Switching to \(option.label)…")
+            return
+        }
+        onToast?("Quality locked by source stream (single bitrate).")
+    }
+
+    private func discoverQualityOptions(from url: URL, headers: [String: String], isRemote: Bool) {
+        qualityFetchTask?.cancel()
+        let isLocal = (url.host == "127.0.0.1" || url.host == "localhost")
+        let lowerPath = url.path.lowercased()
+        let mightBeHLS = lowerPath.hasSuffix(".m3u8") || url.absoluteString.lowercased().contains(".m3u8")
+        guard mightBeHLS else {
+            if isRemote {
+                qualityOptions = StreamQualityOption.fallbackTiers
+            }
+            return
+        }
+        let session: URLSession = isLocal ? .shared : (lastStoreRef?.makeNetworkSession(requestTimeout: 10, resourceTimeout: 15) ?? .shared)
+        qualityFetchTask = Task { [weak self] in
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 10
+            if !isLocal {
+                for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            }
+            guard let (data, resp) = try? await session.data(for: req),
+                  !Task.isCancelled else { return }
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return }
+            guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else { return }
+            let parsed = Self.parseHLSQualities(from: text)
+            await MainActor.run {
+                guard let self, !Task.isCancelled else { return }
+                if parsed.count > 1 {
+                    self.qualityOptions = [.autoHighest] + parsed
+                } else if isRemote {
+                    self.qualityOptions = StreamQualityOption.fallbackTiers
+                }
+            }
+        }
+    }
+
+    nonisolated private static func parseHLSQualities(from manifest: String) -> [StreamQualityOption] {
+        var found: [StreamQualityOption] = []
+        var seenKey = Set<String>()
+        for rawLine in manifest.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("#EXT-X-STREAM-INF:") else { continue }
+            let attrsStr = String(line.dropFirst("#EXT-X-STREAM-INF:".count))
+            var bw: Double = 0
+            var width = 0
+            var height = 0
+
+            // Split attributes respecting double-quoted strings
+            var parts: [String] = []
+            var buf = ""
+            var inQuotes = false
+            for ch in attrsStr {
+                if ch == "\"" { inQuotes.toggle(); buf.append(ch) }
+                else if ch == "," && !inQuotes { parts.append(buf); buf = "" }
+                else { buf.append(ch) }
+            }
+            if !buf.isEmpty { parts.append(buf) }
+
+            for part in parts {
+                let kv = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                guard kv.count == 2 else { continue }
+                let k = kv[0].uppercased()
+                let v = kv[1]
+                if k == "BANDWIDTH" || k == "AVERAGE-BANDWIDTH" {
+                    if let n = Double(v), (k == "BANDWIDTH" || bw == 0) { bw = n }
+                } else if k == "RESOLUTION" {
+                    let wh = v.lowercased().split(separator: "x")
+                    if wh.count == 2, let w = Int(wh[0]), let h = Int(wh[1]) {
+                        width = w; height = h
+                    }
+                }
+            }
+
+            let dedupKey = height > 0 ? "h_\(height)" : "b_\(Int(bw / 200_000))"
+            guard seenKey.insert(dedupKey).inserted else { continue }
+            let label: String
+            if height >= 2160 {
+                label = bw > 0 ? String(format: "4K · %dp (%.1f Mbps)", height, bw / 1_000_000) : "4K · \(height)p"
+            } else if height > 0 {
+                let mbps = bw >= 1_000_000 ? String(format: " (%.1f Mbps)", bw / 1_000_000) : (bw > 0 ? String(format: " (%.0f Kbps)", bw / 1000) : "")
+                label = "\(height)p\(mbps)"
+            } else if bw > 0 {
+                label = bw >= 1_000_000 ? String(format: "%.1f Mbps", bw / 1_000_000) : String(format: "%.0f Kbps", bw / 1000)
+            } else {
+                continue
+            }
+            found.append(StreamQualityOption(id: dedupKey, label: label, width: width, height: height, bandwidth: bw, isAuto: false))
+        }
+        // Sort highest resolution & bitrate FIRST
+        return found.sorted { a, b in
+            if a.height != b.height { return a.height > b.height }
+            return a.bandwidth > b.bandwidth
+        }
     }
 
     func loadExternalSubtitle(url: URL) {

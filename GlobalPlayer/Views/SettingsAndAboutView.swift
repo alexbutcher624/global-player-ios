@@ -121,6 +121,19 @@ struct SettingsView: View {
                     Toggle("Auto Picture-in-Picture", isOn: $store.autoPipEnabled).font(GpFont.medium(14))
                     Toggle("Pin Subtitles Outside Zoom/Pan", isOn: $store.pinSubtitlesOutsideZoom).font(GpFont.medium(14))
                     Toggle("Background Audio Playback", isOn: $store.backgroundAudioEnabled).font(GpFont.medium(14))
+                    Divider().overlay(p.hairline)
+                    Toggle("Night Mode (Warm Filter)", isOn: $store.nightModeEnabled).font(GpFont.medium(14))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Screen Dimmer: \(Int(store.screenDimLevel * 100))%").font(GpFont.medium(13.5))
+                        Slider(value: $store.screenDimLevel, in: 0...0.75, step: 0.05).tint(p.accent)
+                    }
+                    if store.nightModeEnabled {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Night Warmth: \(Int(store.nightModeWarmth * 100))%").font(GpFont.medium(13.5))
+                            Slider(value: $store.nightModeWarmth, in: 0.05...0.45, step: 0.02).tint(Color(hex: 0xFFB020))
+                        }
+                    }
+                    Divider().overlay(p.hairline)
                     Toggle("Swipe Left for Brightness", isOn: $store.gestureBrightnessEnabled).font(GpFont.medium(14))
                     Toggle("Swipe Right for Volume / Boost", isOn: $store.gestureVolumeEnabled).font(GpFont.medium(14))
                     Toggle("Horizontal Swipe to Seek", isOn: $store.gestureSeekEnabled).font(GpFont.medium(14))

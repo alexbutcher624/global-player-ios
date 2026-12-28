@@ -51,6 +51,11 @@ final class AppStore: ObservableObject {
     @Published var eqPresetName: String { didSet { save() } }
     @Published var shortcutOrder: [PlayerShortcut] { didSet { save() } }
 
+    // Night Mode & Screen Dimmer (stored separately to keep PersistedState 100% backwards-compatible)
+    @Published var nightModeEnabled: Bool { didSet { UserDefaults.standard.set(nightModeEnabled, forKey: "gp_night_mode_enabled") } }
+    @Published var screenDimLevel: Double { didSet { UserDefaults.standard.set(screenDimLevel, forKey: "gp_screen_dim_level") } }
+    @Published var nightModeWarmth: Double { didSet { UserDefaults.standard.set(nightModeWarmth, forKey: "gp_night_mode_warmth") } }
+
     // Proxy Settings
     @Published var proxyType: ProxyType { didSet { save() } }
     @Published var proxyHost: String { didSet { save() } }
@@ -223,6 +228,9 @@ final class AppStore: ObservableObject {
         self.eqPreampDb = s.eqPreampDb
         self.eqPresetName = s.eqPresetName
         self.shortcutOrder = s.shortcutOrder.isEmpty ? PlayerShortcut.defaultOrder : s.shortcutOrder
+        self.nightModeEnabled = UserDefaults.standard.bool(forKey: "gp_night_mode_enabled")
+        self.screenDimLevel = UserDefaults.standard.object(forKey: "gp_screen_dim_level") as? Double ?? 0.0
+        self.nightModeWarmth = UserDefaults.standard.object(forKey: "gp_night_mode_warmth") as? Double ?? 0.22
         self.proxyType = s.proxyType
         self.proxyHost = s.proxyHost
         self.proxyPort = s.proxyPort

@@ -341,10 +341,12 @@ enum PipAspectRatio: String, Codable, CaseIterable, Identifiable {
 }
 
 enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
-    case loop, speed, eq, audioDelay, subDelay, aspect, snapshot, sleep, abRepeat, deinterlace, boost, skipIntro, bookmark, floatingPip
+    case quality, nightMode, loop, speed, eq, audioDelay, subDelay, aspect, snapshot, sleep, abRepeat, deinterlace, boost, skipIntro, bookmark, floatingPip
     var id: String { rawValue }
     var label: String {
         switch self {
+        case .quality: return "Quality"
+        case .nightMode: return "Night"
         case .loop: return "Loop"
         case .speed: return "Speed"
         case .eq: return "EQ"
@@ -363,6 +365,8 @@ enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
     }
     var icon: String {
         switch self {
+        case .quality: return "sparkles.tv"
+        case .nightMode: return "moon.fill"
         case .loop: return "repeat"
         case .speed: return "gauge.with.dots.needle.67percent"
         case .eq: return "slider.vertical.3"
@@ -379,7 +383,7 @@ enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
         case .floatingPip: return "pip.enter"
         }
     }
-    static let defaultOrder: [PlayerShortcut] = [.loop, .speed, .eq, .aspect, .boost, .abRepeat, .skipIntro, .bookmark, .snapshot, .sleep]
+    static let defaultOrder: [PlayerShortcut] = [.quality, .nightMode, .loop, .speed, .eq, .aspect, .boost, .abRepeat, .skipIntro, .bookmark, .snapshot, .sleep]
 }
 
 struct MediaItemModel: Identifiable, Codable, Hashable {
@@ -719,7 +723,7 @@ struct AppConstants {
     static let telegramDeepLink = "tg://resolve?domain=Gautamkumar718"
     static let telegramWebLink = "https://t.me/Gautamkumar718"
     static let legalDisclaimer = "Global Player is a media player only and does not provide any content."
-    static let appVersion = "6.0.0"
+    static let appVersion = "6.1.0"
     static let eqFrequencies: [String] = ["31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
 }
 
