@@ -124,6 +124,7 @@ struct SettingsView: View {
                     Toggle("Swipe Left for Brightness", isOn: $store.gestureBrightnessEnabled).font(GpFont.medium(14))
                     Toggle("Swipe Right for Volume / Boost", isOn: $store.gestureVolumeEnabled).font(GpFont.medium(14))
                     Toggle("Horizontal Swipe to Seek", isOn: $store.gestureSeekEnabled).font(GpFont.medium(14))
+                    Toggle("Double-Tap Left/Right to Seek", isOn: $store.doubleTapSeekEnabled).font(GpFont.medium(14))
                     Toggle("Hold (0.45s) for 2× Speed", isOn: $store.longPress2xEnabled).font(GpFont.medium(14))
                     Stepper("Seek Step: \(store.seekStepSeconds)s", value: $store.seekStepSeconds, in: 5...60, step: 5).font(GpFont.medium(14))
                     Picker("Resume Playback", selection: $store.resumeMode) {
@@ -154,6 +155,14 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Subtitle Background Opacity: \(Int(store.subtitleBgOpacity * 100))%").font(GpFont.medium(13.5))
                         Slider(value: $store.subtitleBgOpacity, in: 0...0.95, step: 0.05).tint(p.accent)
+                    }
+                    Picker("Subtitle Text Color", selection: $store.subtitleColorPreset) {
+                        ForEach(SubtitleColorPreset.allCases) { c in Text(c.label).tag(c) }
+                    }
+                    .pickerStyle(.segmented)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Subtitle Bottom Margin: \(Int(store.subtitleBottomPadding)) pt").font(GpFont.medium(13.5))
+                        Slider(value: $store.subtitleBottomPadding, in: 16...120, step: 4).tint(p.accent)
                     }
                 }
                 .padding(14)

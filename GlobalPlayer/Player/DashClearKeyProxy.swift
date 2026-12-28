@@ -3,9 +3,14 @@ import Network
 import CommonCrypto
 
 /// Pure-Swift on-device MPEG-DASH + ClearKey (CENC AES-128-CTR / CBCS AES-128-CBC)
-/// to local HLS fMP4 transmuxing server running on 127.0.0.1.
-/// Lets iOS/iPadOS play ClearKey-encrypted and clear DASH (.mpd) streams natively
-/// right inside Global Player with zero external dependencies.
+/// to live-refreshing local HLS fMP4 server on 127.0.0.1.
+/// v4.0.0 fixes:
+/// - Continuous live MPD manifest refresh (no more freezing after 12 segments!)
+/// - Stable segment addressing by segment number (zero sliding-window mismatches)
+/// - Decrypted LRU segment cache + automatic background prefetching of next segment
+/// - Automatic retry on transient CDN blips + HTTP Range (206) support
+/// - availabilityStartTime wall-clock calculation for duration-based live MPDs
+/// - #EXT-X-START offset for smooth live playback headroom
 final class DashClearKeyProxy {
     static let shared = DashClearKeyProxy()
 
@@ -16,8 +21,14 @@ final class DashClearKeyProxy {
     private var urlSession: URLSession = .shared
     private let lock = NSLock()
 
+    // Decrypted segment LRU cache (keeps last 28 segments for instant scrubbing & zero re-fetches)
+    private var segmentCache: [String: Data] = [:]
+    private var segmentCacheOrder: [String] = []
+    private let maxCachedSegments = 28
+
     struct TrackConfig {
         let id: String
+        let repId: String
         let isVideo: Bool
         let width: Int
         let height: Int
@@ -25,10 +36,10 @@ final class DashClearKeyProxy {
         let codecs: String
         let language: String
         let initURL: URL
-        let segments: [SegmentEntry]
+        var segments: [SegmentEntry]
         let isLive: Bool
         let targetDuration: Double
-        var tencInfo: TencInfo? = nil
+        var mediaSequence: Int
     }
 
     struct SegmentEntry {
@@ -50,15 +61,19 @@ final class DashClearKeyProxy {
     struct ActiveDashSession {
         let mpdURL: URL
         let headers: [String: String]
-        var keyMap: [String: Data] // lowercase 32-char KID hex -> 16-byte AES key
+        var keyMap: [String: Data]
         var fallbackKey: Data?
         var explicitIV: Data?
         var videoTracks: [TrackConfig]
         var audioTracks: [TrackConfig]
         var isLive: Bool
+        var lastRefreshAt: TimeInterval
+        var minUpdatePeriod: TimeInterval
         var cachedCleanedInit: [String: Data] = [:]
         var cachedTenc: [String: TencInfo] = [:]
+        var segmentLookup: [String: SegmentEntry] = [:] // "\(track.id)_\(seg.number)" -> entry
         let licenseURL: URL?
+        var isRefreshing: Bool = false
     }
 
     // MARK: - Public API
@@ -92,23 +107,20 @@ final class DashClearKeyProxy {
                let lu = URL(string: raw) {
                 licenseURL = lu
             } else if raw.hasPrefix("{") {
-                let parsed = Self.parseClearKeyJSON(raw)
-                for (k, v) in parsed {
+                for (k, v) in Self.parseClearKeyJSON(raw) {
                     keyMap[k] = v
                     if fallbackKey == nil { fallbackKey = v }
                 }
             }
         }
 
-        // Fetch MPD manifest
-        let mpdData = try await fetchData(url: mpdURL, headers: headers)
+        let mpdData = try await fetchDataWithRetry(url: mpdURL, headers: headers, retries: 2)
         guard let mpdXML = String(data: mpdData, encoding: .utf8) ?? String(data: mpdData, encoding: .isoLatin1) else {
             throw NSError(domain: "DashProxy", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid DASH manifest encoding."])
         }
 
-        var (videoTracks, audioTracks, isLive, psshKids) = DashManifestParser.parse(xml: mpdXML, baseURL: mpdURL)
+        var (videoTracks, audioTracks, isLive, psshKids, minUpdate) = DashManifestParser.parse(xml: mpdXML, baseURL: mpdURL)
 
-        // If ClearKey license URL is configured and we have KIDs (from MPD or playlist), fetch keys now
         if let lu = licenseURL, keyMap.isEmpty, !psshKids.isEmpty {
             if let fetched = try? await fetchClearKeyLicense(licenseURL: lu, kidsHex: psshKids, headers: headers) {
                 for (k, v) in fetched {
@@ -119,11 +131,18 @@ final class DashClearKeyProxy {
         }
 
         guard !videoTracks.isEmpty || !audioTracks.isEmpty else {
-            throw NSError(domain: "DashProxy", code: -2, userInfo: [NSLocalizedDescriptionKey: "DASH manifest contained no playable video or audio tracks."])
+            throw NSError(domain: "DashProxy", code: -2, userInfo: [NSLocalizedDescriptionKey: "DASH manifest contained no playable tracks."])
         }
 
-        // Sort highest quality first so default matches user preference
+        // Highest quality first!
         videoTracks.sort { ($0.height, $0.bandwidth) > ($1.height, $1.bandwidth) }
+
+        var lookup: [String: SegmentEntry] = [:]
+        for t in (videoTracks + audioTracks) {
+            for seg in t.segments {
+                lookup["\(t.id)_\(seg.number)"] = seg
+            }
+        }
 
         let session = ActiveDashSession(
             mpdURL: mpdURL,
@@ -134,10 +153,16 @@ final class DashClearKeyProxy {
             videoTracks: videoTracks,
             audioTracks: audioTracks,
             isLive: isLive,
+            lastRefreshAt: Date().timeIntervalSince1970,
+            minUpdatePeriod: max(1.5, min(6.0, minUpdate)),
+            segmentLookup: lookup,
             licenseURL: licenseURL
         )
+
         lock.lock()
         activeSession = session
+        segmentCache.removeAll()
+        segmentCacheOrder.removeAll()
         lock.unlock()
 
         let stamp = Int(Date().timeIntervalSince1970 * 1000)
@@ -150,6 +175,73 @@ final class DashClearKeyProxy {
     func stop() {
         lock.lock()
         activeSession = nil
+        segmentCache.removeAll()
+        segmentCacheOrder.removeAll()
+        lock.unlock()
+    }
+
+    // MARK: - Live Manifest Refresh (Fixes freezing after a few seconds!)
+    private func refreshLiveManifestIfNeeded() async {
+        lock.lock()
+        guard let session = activeSession, session.isLive else { lock.unlock(); return }
+        let age = Date().timeIntervalSince1970 - session.lastRefreshAt
+        if age < session.minUpdatePeriod || session.isRefreshing {
+            lock.unlock()
+            return
+        }
+        activeSession?.isRefreshing = true
+        let mpdURL = session.mpdURL
+        let headers = session.headers
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            activeSession?.isRefreshing = false
+            lock.unlock()
+        }
+
+        guard let mpdData = try? await fetchDataWithRetry(url: mpdURL, headers: headers, retries: 1),
+              let mpdXML = String(data: mpdData, encoding: .utf8) ?? String(data: mpdData, encoding: .isoLatin1) else {
+            return
+        }
+
+        let (newVideos, newAudios, _, _, minUpdate) = DashManifestParser.parse(xml: mpdXML, baseURL: mpdURL)
+        guard !newVideos.isEmpty || !newAudios.isEmpty else { return }
+
+        lock.lock()
+        guard var current = activeSession else { lock.unlock(); return }
+        current.lastRefreshAt = Date().timeIntervalSince1970
+        current.minUpdatePeriod = max(1.5, min(6.0, minUpdate))
+
+        // Match refreshed segments to existing stable track IDs by repId!
+        for nv in newVideos {
+            if let idx = current.videoTracks.firstIndex(where: { $0.repId == nv.repId }) {
+                let tid = current.videoTracks[idx].id
+                current.videoTracks[idx].segments = nv.segments
+                if let firstNum = nv.segments.first?.number {
+                    current.videoTracks[idx].mediaSequence = max(current.videoTracks[idx].mediaSequence, firstNum)
+                }
+                for seg in nv.segments { current.segmentLookup["\(tid)_\(seg.number)"] = seg }
+            }
+        }
+        for na in newAudios {
+            if let idx = current.audioTracks.firstIndex(where: { $0.repId == na.repId }) {
+                let tid = current.audioTracks[idx].id
+                current.audioTracks[idx].segments = na.segments
+                if let firstNum = na.segments.first?.number {
+                    current.audioTracks[idx].mediaSequence = max(current.audioTracks[idx].mediaSequence, firstNum)
+                }
+                for seg in na.segments { current.segmentLookup["\(tid)_\(seg.number)"] = seg }
+            }
+        }
+        // Keep lookup bounded (~600 entries)
+        if current.segmentLookup.count > 600 {
+            let keepKeys = Set((current.videoTracks + current.audioTracks).flatMap { t in
+                t.segments.map { "\(t.id)_\($0.number)" }
+            })
+            current.segmentLookup = current.segmentLookup.filter { keepKeys.contains($0.key) }
+        }
+        activeSession = current
         lock.unlock()
     }
 
@@ -191,58 +283,76 @@ final class DashClearKeyProxy {
         conn.start(queue: queue)
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, err in
             guard let self, let data, err == nil,
-                  let req = String(data: data, encoding: .utf8),
-                  let firstLine = req.components(separatedBy: "\r\n").first else {
+                  let req = String(data: data, encoding: .utf8) else {
                 conn.cancel()
                 return
             }
+            let lines = req.components(separatedBy: "\r\n")
+            guard let firstLine = lines.first else { conn.cancel(); return }
             let parts = firstLine.components(separatedBy: " ")
             guard parts.count >= 2 else { conn.cancel(); return }
             let path = parts[1].components(separatedBy: "?").first ?? parts[1]
 
+            // Parse optional Range header (AVPlayer sends Range: bytes=0-1 probes!)
+            var rangeHeader: String? = nil
+            for l in lines.dropFirst() {
+                if l.lowercased().hasPrefix("range:") {
+                    rangeHeader = l.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+
             Task {
-                await self.routeRequest(path: path, conn: conn)
+                await self.routeRequest(path: path, rangeHeader: rangeHeader, conn: conn)
             }
         }
     }
 
-    private func routeRequest(path: String, conn: NWConnection) async {
+    private func routeRequest(path: String, rangeHeader: String?, conn: NWConnection) async {
         lock.lock()
-        guard let session = activeSession else {
+        guard let initialSession = activeSession else {
             lock.unlock()
-            sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data("No active session".utf8))
+            sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data("No active session".utf8), rangeHeader: nil)
             return
         }
         lock.unlock()
 
         if path.hasPrefix("/master_") && path.hasSuffix(".m3u8") {
-            let playlist = buildMasterPlaylist(session: session)
-            sendResponse(conn: conn, status: "200 OK", contentType: "application/vnd.apple.mpegurl", body: Data(playlist.utf8))
+            let playlist = buildMasterPlaylist(session: initialSession)
+            sendResponse(conn: conn, status: "200 OK", contentType: "application/vnd.apple.mpegurl", body: Data(playlist.utf8), rangeHeader: nil)
             return
         }
 
         if path.hasPrefix("/track_") && path.hasSuffix(".m3u8") {
+            // Refresh live MPD before serving updated sliding window!
+            if initialSession.isLive {
+                await refreshLiveManifestIfNeeded()
+            }
+            lock.lock()
+            let latest = activeSession
+            lock.unlock()
             let id = String(path.dropFirst("/track_".count).dropLast(".m3u8".count))
-            guard let track = (session.videoTracks + session.audioTracks).first(where: { $0.id == id }) else {
-                sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+            guard let session = latest,
+                  let track = (session.videoTracks + session.audioTracks).first(where: { $0.id == id }) else {
+                sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), rangeHeader: nil)
                 return
             }
             let m3u8 = buildMediaPlaylist(track: track)
-            sendResponse(conn: conn, status: "200 OK", contentType: "application/vnd.apple.mpegurl", body: Data(m3u8.utf8))
+            sendResponse(conn: conn, status: "200 OK", contentType: "application/vnd.apple.mpegurl", body: Data(m3u8.utf8), rangeHeader: nil)
             return
         }
 
         if path.hasPrefix("/init_") && path.hasSuffix(".mp4") {
             let id = String(path.dropFirst("/init_".count).dropLast(".mp4".count))
-            guard let track = (session.videoTracks + session.audioTracks).first(where: { $0.id == id }) else {
-                sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+            guard let track = (initialSession.videoTracks + initialSession.audioTracks).first(where: { $0.id == id }) else {
+                sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), rangeHeader: nil)
                 return
             }
             do {
-                let cleaned = try await fetchAndCleanInit(track: track, headers: session.headers)
-                sendResponse(conn: conn, status: "200 OK", contentType: "video/mp4", body: cleaned)
+                let cleaned = try await fetchAndCleanInit(track: track, headers: initialSession.headers)
+                sendResponse(conn: conn, status: "200 OK", contentType: "video/mp4", body: cleaned, rangeHeader: rangeHeader)
             } catch {
-                sendResponse(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data(error.localizedDescription.utf8))
+                sendResponse(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data(error.localizedDescription.utf8), rangeHeader: nil)
             }
             return
         }
@@ -250,48 +360,134 @@ final class DashClearKeyProxy {
         if path.hasPrefix("/seg_") && path.hasSuffix(".m4s") {
             let stripped = String(path.dropFirst("/seg_".count).dropLast(".m4s".count))
             guard let underIdx = stripped.lastIndex(of: "_") else {
-                sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data())
+                sendResponse(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data(), rangeHeader: nil)
                 return
             }
-            let id = String(stripped[..<underIdx])
-            let segIdx = Int(stripped[stripped.index(after: underIdx)...]) ?? -1
-            guard let track = (session.videoTracks + session.audioTracks).first(where: { $0.id == id }),
-                  track.segments.indices.contains(segIdx) else {
-                sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+            let trackId = String(stripped[..<underIdx])
+            let segNumber = Int(stripped[stripped.index(after: underIdx)...]) ?? -1
+            let lookupKey = "\(trackId)_\(segNumber)"
+
+            // Fast path: serve from decrypted cache instantly!
+            if let cached = cachedSegment(lookupKey) {
+                sendResponse(conn: conn, status: "200 OK", contentType: "video/iso.segment", body: cached, rangeHeader: rangeHeader)
+                prefetchNextSegment(trackId: trackId, nextNumber: segNumber + 1)
                 return
             }
-            let seg = track.segments[segIdx]
-            do {
-                // Ensure init has been parsed so tenc metadata exists
-                _ = try await fetchAndCleanInit(track: track, headers: session.headers)
-                let rawSeg = try await fetchData(url: seg.url, headers: session.headers)
+
+            lock.lock()
+            let segEntry = activeSession?.segmentLookup[lookupKey]
+            let track = activeSession?.videoTracks.first(where: { $0.id == trackId })
+                ?? activeSession?.audioTracks.first(where: { $0.id == trackId })
+            let headers = activeSession?.headers ?? [:]
+            lock.unlock()
+
+            guard let seg = segEntry, let t = track else {
+                // Attempt quick refresh in case segment number just appeared
+                if initialSession.isLive { await refreshLiveManifestIfNeeded() }
                 lock.lock()
-                let tenc = activeSession?.cachedTenc[track.id]
-                let keys = activeSession?.keyMap ?? [:]
-                let fallback = activeSession?.fallbackKey
-                let explicitIV = activeSession?.explicitIV
+                let retrySeg = activeSession?.segmentLookup[lookupKey]
+                let retryTrack = activeSession?.videoTracks.first(where: { $0.id == trackId })
+                    ?? activeSession?.audioTracks.first(where: { $0.id == trackId })
                 lock.unlock()
-                let decrypted = Mp4ClearKeyDecryptor.decryptMediaSegment(
-                    data: rawSeg,
-                    tenc: tenc,
-                    keyMap: keys,
-                    fallbackKey: fallback,
-                    explicitIV: explicitIV
-                )
-                sendResponse(conn: conn, status: "200 OK", contentType: "video/iso.segment", body: decrypted)
-            } catch {
-                sendResponse(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data(error.localizedDescription.utf8))
+                guard let s2 = retrySeg, let t2 = retryTrack else {
+                    sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), rangeHeader: nil)
+                    return
+                }
+                await serveSegment(lookupKey: lookupKey, seg: s2, track: t2, headers: headers, rangeHeader: rangeHeader, conn: conn)
+                return
             }
+            await serveSegment(lookupKey: lookupKey, seg: seg, track: t, headers: headers, rangeHeader: rangeHeader, conn: conn)
             return
         }
 
-        sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data())
+        sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data(), rangeHeader: nil)
     }
 
-    private func sendResponse(conn: NWConnection, status: String, contentType: String, body: Data) {
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    private func serveSegment(lookupKey: String, seg: SegmentEntry, track: TrackConfig, headers: [String: String], rangeHeader: String?, conn: NWConnection) async {
+        do {
+            let decrypted = try await fetchAndDecryptSegment(lookupKey: lookupKey, seg: seg, track: track, headers: headers)
+            sendResponse(conn: conn, status: "200 OK", contentType: "video/iso.segment", body: decrypted, rangeHeader: rangeHeader)
+            prefetchNextSegment(trackId: track.id, nextNumber: seg.number + 1)
+        } catch {
+            sendResponse(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data(error.localizedDescription.utf8), rangeHeader: nil)
+        }
+    }
+
+    private func fetchAndDecryptSegment(lookupKey: String, seg: SegmentEntry, track: TrackConfig, headers: [String: String]) async throws -> Data {
+        if let hit = cachedSegment(lookupKey) { return hit }
+        _ = try await fetchAndCleanInit(track: track, headers: headers)
+        let rawSeg = try await fetchDataWithRetry(url: seg.url, headers: headers, retries: 2)
+        lock.lock()
+        let tenc = activeSession?.cachedTenc[track.id]
+        let keys = activeSession?.keyMap ?? [:]
+        let fallback = activeSession?.fallbackKey
+        let explicitIV = activeSession?.explicitIV
+        lock.unlock()
+        let decrypted = Mp4ClearKeyDecryptor.decryptMediaSegment(
+            data: rawSeg, tenc: tenc, keyMap: keys, fallbackKey: fallback, explicitIV: explicitIV
+        )
+        storeCachedSegment(lookupKey, data: decrypted)
+        return decrypted
+    }
+
+    private func prefetchNextSegment(trackId: String, nextNumber: Int) {
+        let nextKey = "\(trackId)_\(nextNumber)"
+        if cachedSegment(nextKey) != nil { return }
+        lock.lock()
+        guard let session = activeSession,
+              let nextSeg = session.segmentLookup[nextKey],
+              let track = session.videoTracks.first(where: { $0.id == trackId })
+                ?? session.audioTracks.first(where: { $0.id == trackId }) else {
+            lock.unlock()
+            return
+        }
+        let headers = session.headers
+        lock.unlock()
+        Task.detached(priority: .utility) { [weak self] in
+            _ = try? await self?.fetchAndDecryptSegment(lookupKey: nextKey, seg: nextSeg, track: track, headers: headers)
+        }
+    }
+
+    private func cachedSegment(_ key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return segmentCache[key]
+    }
+
+    private func storeCachedSegment(_ key: String, data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        if segmentCache[key] != nil { return }
+        segmentCache[key] = data
+        segmentCacheOrder.append(key)
+        while segmentCacheOrder.count > maxCachedSegments {
+            let oldest = segmentCacheOrder.removeFirst()
+            segmentCache.removeValue(forKey: oldest)
+        }
+    }
+
+    private func sendResponse(conn: NWConnection, status: String, contentType: String, body: Data, rangeHeader: String?) {
+        var finalStatus = status
+        var payload = body
+        var extraHeaders = "Accept-Ranges: bytes\r\n"
+
+        if status == "200 OK", let rh = rangeHeader?.lowercased(), rh.hasPrefix("bytes="), !body.isEmpty {
+            let spec = rh.dropFirst(6).components(separatedBy: ",").first ?? ""
+            let bounds = spec.components(separatedBy: "-")
+            if bounds.count == 2 {
+                let start = Int(bounds[0]) ?? 0
+                let end = min(body.count - 1, bounds[1].isEmpty ? (body.count - 1) : (Int(bounds[1]) ?? (body.count - 1)))
+                if start >= 0 && start <= end && end < body.count {
+                    payload = body.subdata(in: start..<(end + 1))
+                    finalStatus = "206 Partial Content"
+                    extraHeaders += "Content-Range: bytes \(start)-\(end)/\(body.count)\r\n"
+                }
+            }
+        }
+
+        let header = "HTTP/1.1 \(finalStatus)\r\nContent-Type: \(contentType)\r\nContent-Length: \(payload.count)\r\n\(extraHeaders)Access-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
         var resp = Data(header.utf8)
-        resp.append(body)
+        resp.append(payload)
         conn.send(content: resp, completion: .contentProcessed { _ in
             conn.cancel()
         })
@@ -303,7 +499,7 @@ final class DashClearKeyProxy {
 
         for a in session.audioTracks {
             let lang = a.language.isEmpty ? "und" : a.language
-            let name = a.language.isEmpty ? "Audio \(a.id)" : a.language.uppercased()
+            let name = a.language.isEmpty ? "Audio \(a.repId)" : a.language.uppercased()
             let def = (a.id == session.audioTracks.first?.id) ? "YES" : "NO"
             lines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",LANGUAGE=\"\(lang)\",NAME=\"\(name)\",DEFAULT=\(def),AUTOSELECT=YES,URI=\"/track_\(a.id).m3u8\"")
         }
@@ -329,13 +525,19 @@ final class DashClearKeyProxy {
             "#EXTM3U",
             "#EXT-X-VERSION:7",
             "#EXT-X-TARGETDURATION:\(target)",
-            "#EXT-X-MEDIA-SEQUENCE:\(track.segments.first?.number ?? 0)",
+            "#EXT-X-MEDIA-SEQUENCE:\(track.segments.first?.number ?? track.mediaSequence)",
             "#EXT-X-MAP:URI=\"/init_\(track.id).mp4\""
         ]
-        if !track.isLive { lines.append("#EXT-X-PLAYLIST-TYPE:VOD") }
-        for (i, seg) in track.segments.enumerated() {
+        if track.isLive {
+            // Give AVPlayer healthy headroom behind live edge so playback never stutters!
+            let startOffset = min(10.0, max(4.0, track.targetDuration * 2.5))
+            lines.append(String(format: "#EXT-X-START:TIME-OFFSET=-%.1f,PRECISE=NO", startOffset))
+        } else {
+            lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
+        }
+        for seg in track.segments {
             lines.append(String(format: "#EXTINF:%.3f,", max(0.5, seg.durationSec)))
-            lines.append("/seg_\(track.id)_\(i).m4s")
+            lines.append("/seg_\(track.id)_\(seg.number).m4s")
         }
         if !track.isLive { lines.append("#EXT-X-ENDLIST") }
         return lines.joined(separator: "\n") + "\n"
@@ -349,10 +551,9 @@ final class DashClearKeyProxy {
         }
         lock.unlock()
 
-        let rawInit = try await fetchData(url: track.initURL, headers: headers)
+        let rawInit = try await fetchDataWithRetry(url: track.initURL, headers: headers, retries: 2)
         let (cleaned, tenc) = Mp4ClearKeyDecryptor.stripInitEncryption(data: rawInit)
 
-        // If we got a KID from tenc and have a license URL but no key yet, fetch it now
         if let t = tenc, !t.defaultKIDHex.isEmpty {
             lock.lock()
             let needKey = activeSession?.keyMap[t.defaultKIDHex] == nil && activeSession?.fallbackKey == nil
@@ -377,22 +578,37 @@ final class DashClearKeyProxy {
         return cleaned
     }
 
-    private func fetchData(url: URL, headers: [String: String]) async throws -> Data {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 18
-        req.setValue(headers["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)", forHTTPHeaderField: "User-Agent")
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        let (data, resp) = try await urlSession.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw NSError(domain: "DashProxy", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) fetching stream segment."])
+    private func fetchDataWithRetry(url: URL, headers: [String: String], retries: Int) async throws -> Data {
+        var lastError: Error = NSError(domain: "DashProxy", code: -1, userInfo: [NSLocalizedDescriptionKey: "Network error"])
+        for attempt in 0...retries {
+            do {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 14
+                req.setValue(headers["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/4.0)", forHTTPHeaderField: "User-Agent")
+                for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                let (data, resp) = try await urlSession.data(for: req)
+                if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    lastError = NSError(domain: "DashProxy", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+                    if attempt < retries && http.statusCode >= 500 {
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        continue
+                    }
+                    throw lastError
+                }
+                return data
+            } catch {
+                lastError = error
+                if attempt < retries {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
         }
-        return data
+        throw lastError
     }
 
     private func fetchClearKeyLicense(licenseURL: URL, kidsHex: [String], headers: [String: String]) async throws -> [String: Data] {
         let kidsB64 = kidsHex.compactMap { Data.fromHex($0)?.base64URLEncodedString() }
-        let bodyObj: [String: Any] = ["kids": kidsB64, "type": "temporary"]
-        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
+        let bodyData = try JSONSerialization.data(withJSONObject: ["kids": kidsB64, "type": "temporary"])
         var req = URLRequest(url: licenseURL)
         req.httpMethod = "POST"
         req.httpBody = bodyData
@@ -406,9 +622,7 @@ final class DashClearKeyProxy {
     static func parseClearKeyJSON(_ json: String) -> [String: Data] {
         guard let data = json.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let keys = root["keys"] as? [[String: Any]] else {
-            return [:]
-        }
+              let keys = root["keys"] as? [[String: Any]] else { return [:] }
         var out: [String: Data] = [:]
         for entry in keys {
             guard let kidB64 = entry["kid"] as? String,
@@ -422,7 +636,7 @@ final class DashClearKeyProxy {
     }
 }
 
-// MARK: - Pure-Swift ISO BMFF (fMP4) ClearKey Decryptor (cenc CTR & cbcs CBC)
+// MARK: - ISO BMFF (fMP4) ClearKey Decryptor (cenc CTR & cbcs CBC)
 enum Mp4ClearKeyDecryptor {
     private static let containerBoxes: Set<String> = ["moov", "trak", "mdia", "minf", "stbl", "moof", "traf", "mvex"]
 
@@ -443,10 +657,7 @@ enum Mp4ClearKeyDecryptor {
             guard boxSize >= 8 && offset + boxSize <= end - removedTotal else { break }
 
             if type == "pssh" || type == "sinf" {
-                // Parse tenc inside sinf before removing
-                if type == "sinf" {
-                    tencOut = parseSinf(b, start: offset + 8, end: offset + boxSize) ?? tencOut
-                }
+                if type == "sinf" { tencOut = parseSinf(b, start: offset + 8, end: offset + boxSize) ?? tencOut }
                 b.removeSubrange(offset..<(offset + boxSize))
                 removedTotal += boxSize
                 continue
@@ -511,7 +722,6 @@ enum Mp4ClearKeyDecryptor {
                 offset += (boxSize - childRemoved)
                 continue
             }
-
             offset += boxSize
         }
         return removedTotal
@@ -536,9 +746,8 @@ enum Mp4ClearKeyDecryptor {
             let sz = Int(readU32(b, off))
             let tp = readFourCC(b, off + 4)
             guard sz >= 8 && off + sz <= end else { break }
-            if tp == "schm" && sz >= 16 {
-                scheme = readFourCC(b, off + 12)
-            } else if tp == "schi" {
+            if tp == "schm" && sz >= 16 { scheme = readFourCC(b, off + 12) }
+            else if tp == "schi" {
                 var sOff = off + 8
                 while sOff + 8 <= off + sz {
                     let sSz = Int(readU32(b, sOff))
@@ -555,18 +764,12 @@ enum Mp4ClearKeyDecryptor {
                         var constIV = Data()
                         if ivSize == 0 && isProt != 0 && sOff + 33 < sOff + sSz {
                             let cLen = Int(b[sOff + 32])
-                            if sOff + 33 + cLen <= sOff + sSz {
-                                constIV = Data(b[(sOff + 33)..<(sOff + 33 + cLen)])
-                            }
+                            if sOff + 33 + cLen <= sOff + sSz { constIV = Data(b[(sOff + 33)..<(sOff + 33 + cLen)]) }
                         }
                         return DashClearKeyProxy.TencInfo(
-                            scheme: scheme,
-                            defaultIsProtected: isProt,
-                            defaultPerSampleIVSize: ivSize,
-                            defaultKIDHex: kidHex,
-                            defaultConstantIV: constIV,
-                            cryptByteBlock: cryptBlocks,
-                            skipByteBlock: skipBlocks
+                            scheme: scheme, defaultIsProtected: isProt, defaultPerSampleIVSize: ivSize,
+                            defaultKIDHex: kidHex, defaultConstantIV: constIV,
+                            cryptByteBlock: cryptBlocks, skipByteBlock: skipBlocks
                         )
                     }
                     sOff += sSz
@@ -577,13 +780,7 @@ enum Mp4ClearKeyDecryptor {
         return nil
     }
 
-    static func decryptMediaSegment(
-        data: Data,
-        tenc: DashClearKeyProxy.TencInfo?,
-        keyMap: [String: Data],
-        fallbackKey: Data?,
-        explicitIV: Data?
-    ) -> Data {
+    static func decryptMediaSegment(data: Data, tenc: DashClearKeyProxy.TencInfo?, keyMap: [String: Data], fallbackKey: Data?, explicitIV: Data?) -> Data {
         guard let tenc, tenc.defaultIsProtected != 0 else { return data }
         guard let key = keyMap[tenc.defaultKIDHex] ?? fallbackKey, key.count == 16 else { return data }
 
@@ -630,32 +827,21 @@ enum Mp4ClearKeyDecryptor {
         return Data(b)
     }
 
-    private static func parseMoof(
-        _ b: inout [UInt8], start: Int, end: Int, ivSize: Int,
-        defaultSampleSize: inout Int,
-        sampleSizes: inout [Int],
-        trunDataOffset: inout Int?,
-        sampleIVs: inout [Data],
-        subsamples: inout [[(Int, Int)]]
-    ) {
+    private static func parseMoof(_ b: inout [UInt8], start: Int, end: Int, ivSize: Int, defaultSampleSize: inout Int, sampleSizes: inout [Int], trunDataOffset: inout Int?, sampleIVs: inout [Data], subsamples: inout [[(Int, Int)]]) {
         var off = start
         while off + 8 <= end {
             let sz = Int(readU32(b, off))
             let tp = readFourCC(b, off + 4)
             guard sz >= 8 && off + sz <= end else { break }
             if tp == "traf" {
-                parseMoof(&b, start: off + 8, end: off + sz, ivSize: ivSize,
-                          defaultSampleSize: &defaultSampleSize, sampleSizes: &sampleSizes,
-                          trunDataOffset: &trunDataOffset, sampleIVs: &sampleIVs, subsamples: &subsamples)
+                parseMoof(&b, start: off + 8, end: off + sz, ivSize: ivSize, defaultSampleSize: &defaultSampleSize, sampleSizes: &sampleSizes, trunDataOffset: &trunDataOffset, sampleIVs: &sampleIVs, subsamples: &subsamples)
             } else if tp == "tfhd" && sz >= 16 {
                 let flags = Int(readU24(b, off + 9))
                 var p = off + 16
                 if (flags & 0x01) != 0 { p += 8 }
                 if (flags & 0x02) != 0 { p += 4 }
                 if (flags & 0x08) != 0 { p += 4 }
-                if (flags & 0x10) != 0 && p + 4 <= off + sz {
-                    defaultSampleSize = Int(readU32(b, p))
-                }
+                if (flags & 0x10) != 0 && p + 4 <= off + sz { defaultSampleSize = Int(readU32(b, p)) }
             } else if tp == "trun" && sz >= 16 {
                 let flags = Int(readU24(b, off + 9))
                 let count = Int(readU32(b, off + 12))
@@ -670,9 +856,7 @@ enum Mp4ClearKeyDecryptor {
                     if (flags & 0x200) != 0 && p + 4 <= off + sz {
                         sampleSizes.append(Int(readU32(b, p)))
                         p += 4
-                    } else {
-                        sampleSizes.append(defaultSampleSize)
-                    }
+                    } else { sampleSizes.append(defaultSampleSize) }
                     if (flags & 0x400) != 0 { p += 4 }
                     if (flags & 0x800) != 0 { p += 4 }
                 }
@@ -685,27 +869,20 @@ enum Mp4ClearKeyDecryptor {
                     if ivSize > 0 && p + ivSize <= off + sz {
                         sampleIVs.append(Data(b[p..<(p + ivSize)]))
                         p += ivSize
-                    } else {
-                        sampleIVs.append(Data())
-                    }
+                    } else { sampleIVs.append(Data()) }
                     if useSubsamples && p + 2 <= off + sz {
                         let subCount = Int(readU16(b, p))
                         p += 2
                         var entries: [(Int, Int)] = []
                         for _ in 0..<subCount {
                             if p + 6 <= off + sz {
-                                let clear = Int(readU16(b, p))
-                                let prot = Int(readU32(b, p + 2))
-                                entries.append((clear, prot))
+                                entries.append((Int(readU16(b, p)), Int(readU32(b, p + 2))))
                                 p += 6
                             }
                         }
                         subsamples.append(entries)
-                    } else {
-                        subsamples.append([])
-                    }
+                    } else { subsamples.append([]) }
                 }
-                // Neutralize senc in place (keeps trun data_offset exact!)
                 overwriteFourCC(&b, off + 4, "free")
             } else if tp == "saiz" || tp == "saio" || tp == "pssh" {
                 overwriteFourCC(&b, off + 4, "free")
@@ -714,56 +891,37 @@ enum Mp4ClearKeyDecryptor {
         }
     }
 
-    private static func decryptSample(
-        _ b: inout [UInt8], offset: Int, size: Int, key: Data, iv: Data,
-        tenc: DashClearKeyProxy.TencInfo, subsamples: [(Int, Int)]
-    ) {
+    private static func decryptSample(_ b: inout [UInt8], offset: Int, size: Int, key: Data, iv: Data, tenc: DashClearKeyProxy.TencInfo, subsamples: [(Int, Int)]) {
         var iv16 = [UInt8](repeating: 0, count: 16)
         let ivBytes = [UInt8](iv)
         for i in 0..<min(16, ivBytes.count) { iv16[i] = ivBytes[i] }
 
         if tenc.scheme == "cbcs" {
-            // AES-128-CBC pattern decryption
             if subsamples.isEmpty {
-                cbcsDecrypt(&b, offset: offset, length: size, key: key, iv: iv16,
-                            cryptBlocks: Int(tenc.cryptByteBlock), skipBlocks: Int(tenc.skipByteBlock))
+                cbcsDecrypt(&b, offset: offset, length: size, key: key, iv: iv16, cryptBlocks: Int(tenc.cryptByteBlock), skipBlocks: Int(tenc.skipByteBlock))
             } else {
                 var pos = offset
                 for (clear, prot) in subsamples {
                     pos += clear
                     if prot > 0 && pos + prot <= offset + size {
-                        cbcsDecrypt(&b, offset: pos, length: prot, key: key, iv: iv16,
-                                    cryptBlocks: Int(tenc.cryptByteBlock), skipBlocks: Int(tenc.skipByteBlock))
+                        cbcsDecrypt(&b, offset: pos, length: prot, key: key, iv: iv16, cryptBlocks: Int(tenc.cryptByteBlock), skipBlocks: Int(tenc.skipByteBlock))
                     }
                     pos += prot
                 }
             }
         } else {
-            // CENC AES-128-CTR
             var cryptor: CCCryptorRef? = nil
             let keyBytes = [UInt8](key)
-            guard CCCryptorCreateWithMode(
-                CCOperation(kCCDecrypt),
-                CCMode(kCCModeCTR),
-                CCAlgorithm(kCCAlgorithmAES),
-                CCPadding(ccNoPadding),
-                iv16,
-                keyBytes,
-                keyBytes.count,
-                nil, 0, 0,
-                CCModeOptions(kCCModeOptionCTR_BE),
-                &cryptor
-            ) == kCCSuccess, let c = cryptor else { return }
+            guard CCCryptorCreateWithMode(CCOperation(kCCDecrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding), iv16, keyBytes, keyBytes.count, nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE), &cryptor) == kCCSuccess, let c = cryptor else { return }
             defer { CCCryptorRelease(c) }
-
             if subsamples.isEmpty {
-                ctrUpdate(c, &b, offset: offset, length: size)
+                cryptUpdate(c, &b, offset: offset, length: size)
             } else {
                 var pos = offset
                 for (clear, prot) in subsamples {
                     pos += clear
                     if prot > 0 && pos + prot <= offset + size {
-                        ctrUpdate(c, &b, offset: pos, length: prot)
+                        cryptUpdate(c, &b, offset: pos, length: prot)
                     }
                     pos += prot
                 }
@@ -771,7 +929,7 @@ enum Mp4ClearKeyDecryptor {
         }
     }
 
-    private static func ctrUpdate(_ c: CCCryptorRef, _ b: inout [UInt8], offset: Int, length: Int) {
+    private static func cryptUpdate(_ c: CCCryptorRef, _ b: inout [UInt8], offset: Int, length: Int) {
         guard length > 0 else { return }
         var out = [UInt8](repeating: 0, count: length)
         var moved = 0
@@ -787,67 +945,45 @@ enum Mp4ClearKeyDecryptor {
         guard length >= 16 else { return }
         let keyBytes = [UInt8](key)
         var cryptor: CCCryptorRef? = nil
-        guard CCCryptorCreateWithMode(
-            CCOperation(kCCDecrypt),
-            CCMode(kCCModeCBC),
-            CCAlgorithm(kCCAlgorithmAES),
-            CCPadding(ccNoPadding),
-            iv,
-            keyBytes,
-            keyBytes.count,
-            nil, 0, 0, 0,
-            &cryptor
-        ) == kCCSuccess, let c = cryptor else { return }
+        guard CCCryptorCreateWithMode(CCOperation(kCCDecrypt), CCMode(kCCModeCBC), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding), iv, keyBytes, keyBytes.count, nil, 0, 0, 0, &cryptor) == kCCSuccess, let c = cryptor else { return }
         defer { CCCryptorRelease(c) }
-
         if cryptBlocks == 0 && skipBlocks == 0 {
-            let fullLen = (length / 16) * 16
-            ctrUpdate(c, &b, offset: offset, length: fullLen)
+            cryptUpdate(c, &b, offset: offset, length: (length / 16) * 16)
             return
         }
         var p = 0
         let end = (length / 16) * 16
         while p < end {
             let chunk = min(cryptBlocks * 16, end - p)
-            if chunk > 0 { ctrUpdate(c, &b, offset: offset + p, length: chunk) }
+            if chunk > 0 { cryptUpdate(c, &b, offset: offset + p, length: chunk) }
             p += (cryptBlocks + skipBlocks) * 16
         }
     }
 
-    private static func readU16(_ b: [UInt8], _ o: Int) -> UInt16 {
-        (UInt16(b[o]) << 8) | UInt16(b[o + 1])
-    }
-    private static func readU24(_ b: [UInt8], _ o: Int) -> UInt32 {
-        (UInt32(b[o]) << 16) | (UInt32(b[o + 1]) << 8) | UInt32(b[o + 2])
-    }
-    private static func readU32(_ b: [UInt8], _ o: Int) -> UInt32 {
-        (UInt32(b[o]) << 24) | (UInt32(b[o + 1]) << 16) | (UInt32(b[o + 2]) << 8) | UInt32(b[o + 3])
-    }
+    private static func readU16(_ b: [UInt8], _ o: Int) -> UInt16 { (UInt16(b[o]) << 8) | UInt16(b[o + 1]) }
+    private static func readU24(_ b: [UInt8], _ o: Int) -> UInt32 { (UInt32(b[o]) << 16) | (UInt32(b[o + 1]) << 8) | UInt32(b[o + 2]) }
+    private static func readU32(_ b: [UInt8], _ o: Int) -> UInt32 { (UInt32(b[o]) << 24) | (UInt32(b[o + 1]) << 16) | (UInt32(b[o + 2]) << 8) | UInt32(b[o + 3]) }
     private static func writeU32(_ b: inout [UInt8], _ o: Int, _ v: UInt32) {
-        b[o] = UInt8((v >> 24) & 0xFF)
-        b[o + 1] = UInt8((v >> 16) & 0xFF)
-        b[o + 2] = UInt8((v >> 8) & 0xFF)
-        b[o + 3] = UInt8(v & 0xFF)
+        b[o] = UInt8((v >> 24) & 0xFF); b[o + 1] = UInt8((v >> 16) & 0xFF); b[o + 2] = UInt8((v >> 8) & 0xFF); b[o + 3] = UInt8(v & 0xFF)
     }
-    private static func readFourCC(_ b: [UInt8], _ o: Int) -> String {
-        String(bytes: b[o..<(o + 4)], encoding: .ascii) ?? "    "
-    }
+    private static func readFourCC(_ b: [UInt8], _ o: Int) -> String { String(bytes: b[o..<(o + 4)], encoding: .ascii) ?? "    " }
     private static func overwriteFourCC(_ b: inout [UInt8], _ o: Int, _ code: String) {
         let bytes = Array(code.utf8)
         for i in 0..<min(4, bytes.count) { b[o + i] = bytes[i] }
     }
 }
 
-// MARK: - Lightweight Pure-Swift DASH (.mpd) XML Parser
+// MARK: - DASH (.mpd) XML Parser with availabilityStartTime & minimumUpdatePeriod
 final class DashManifestParser: NSObject, XMLParserDelegate {
     private let baseURL: URL
     private var mpdBaseURL: String = ""
     private var isLive = false
+    private var availabilityStart: TimeInterval = 0
+    private var minUpdatePeriod: TimeInterval = 2.5
     private var videoTracks: [DashClearKeyProxy.TrackConfig] = []
     private var audioTracks: [DashClearKeyProxy.TrackConfig] = []
     private var defaultKids: Set<String> = []
 
-    // Current parsing context
     private var curContentType = ""
     private var curMime = ""
     private var curLang = ""
@@ -856,7 +992,7 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
     private var curAdaptTimescale: Double = 1
     private var curAdaptDuration: Double = 0
     private var curAdaptStartNum: Int = 1
-    private var curAdaptTimeline: [(Int64, Int64, Int)] = [] // (t, d, r)
+    private var curAdaptTimeline: [(Int64, Int64, Int)] = []
 
     private var curRepId = ""
     private var curWidth = 0
@@ -880,20 +1016,31 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
         if !self.mpdBaseURL.hasSuffix("/") { self.mpdBaseURL += "/" }
     }
 
-    static func parse(xml: String, baseURL: URL) -> ([DashClearKeyProxy.TrackConfig], [DashClearKeyProxy.TrackConfig], Bool, [String]) {
-        guard let data = xml.data(using: .utf8) else { return ([], [], false, []) }
-        let parserObj = DashManifestParser(baseURL: baseURL)
+    static func parse(xml: String, baseURL: URL) -> ([DashClearKeyProxy.TrackConfig], [DashClearKeyProxy.TrackConfig], Bool, [String], TimeInterval) {
+        guard let data = xml.data(using: .utf8) else { return ([], [], false, [], 2.5) }
+        let p = DashManifestParser(baseURL: baseURL)
         let xmlParser = XMLParser(data: data)
-        xmlParser.delegate = parserObj
+        xmlParser.delegate = p
         xmlParser.parse()
-        return (parserObj.videoTracks, parserObj.audioTracks, parserObj.isLive, Array(parserObj.defaultKids))
+        return (p.videoTracks, p.audioTracks, p.isLive, Array(p.defaultKids), p.minUpdatePeriod)
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attrs: [String: String] = [:]) {
         switch elementName {
         case "MPD":
-            let type = (attrs["type"] ?? "static").lowercased()
-            isLive = (type == "dynamic")
+            isLive = ((attrs["type"] ?? "static").lowercased() == "dynamic")
+            if let ast = attrs["availabilityStartTime"] {
+                let iso = ISO8601DateFormatter()
+                iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                if let d = iso.date(from: ast) { availabilityStart = d.timeIntervalSince1970 }
+                else {
+                    iso.formatOptions = [.withInternetDateTime]
+                    availabilityStart = iso.date(from: ast)?.timeIntervalSince1970 ?? 0
+                }
+            }
+            if let mup = attrs["minimumUpdatePeriod"] {
+                minUpdatePeriod = parseIsoDuration(mup) ?? 2.5
+            }
         case "BaseURL":
             inBaseURL = true
             baseURLBuffer = ""
@@ -907,12 +1054,7 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
             curContentType = (attrs["contentType"] ?? "").lowercased()
             curMime = (attrs["mimeType"] ?? "").lowercased()
             curLang = attrs["lang"] ?? ""
-            curAdaptInit = ""
-            curAdaptMedia = ""
-            curAdaptTimescale = 1
-            curAdaptDuration = 0
-            curAdaptStartNum = 1
-            curAdaptTimeline = []
+            curAdaptInit = ""; curAdaptMedia = ""; curAdaptTimescale = 1; curAdaptDuration = 0; curAdaptStartNum = 1; curAdaptTimeline = []
         case "Representation":
             inRep = true
             curRepId = attrs["id"] ?? UUID().uuidString.prefix(6).description
@@ -921,12 +1063,7 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
             curBandwidth = Int(attrs["bandwidth"] ?? "") ?? 500_000
             curCodecs = attrs["codecs"] ?? ""
             if let m = attrs["mimeType"] { curMime = m.lowercased() }
-            curRepInit = ""
-            curRepMedia = ""
-            curRepTimescale = 0
-            curRepDuration = 0
-            curRepStartNum = 0
-            curRepTimeline = []
+            curRepInit = ""; curRepMedia = ""; curRepTimescale = 0; curRepDuration = 0; curRepStartNum = 0; curRepTimeline = []
         case "SegmentTemplate":
             let ts = Double(attrs["timescale"] ?? "") ?? 0
             let dur = Double(attrs["duration"] ?? "") ?? 0
@@ -952,8 +1089,7 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
             let r = Int(attrs["r"] ?? "") ?? 0
             if inRep { curRepTimeline.append((t, d, r)) }
             else if inAdapt { curAdaptTimeline.append((t, d, r)) }
-        default:
-            break
+        default: break
         }
     }
 
@@ -1005,7 +1141,7 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
             var num = startNum
             for (t, d, r) in timeline {
                 if t >= 0 { curTime = t }
-                let repeats = max(0, min(r, 120))
+                let repeats = max(0, min(r, 150))
                 let durSec = Double(d) / timescale
                 if durSec > 0 { avgDur = durSec }
                 for _ in 0...repeats {
@@ -1015,16 +1151,23 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
                     }
                     curTime += d
                     num += 1
-                    if segments.count >= 180 { break }
+                    if segments.count >= 240 { break }
                 }
-                if segments.count >= 180 { break }
+                if segments.count >= 240 { break }
             }
         } else if segDur > 0 {
             let durSec = segDur / timescale
             avgDur = durSec
-            let count = isLive ? 10 : 60
+            var effectiveStart = startNum
+            if isLive && availabilityStart > 0 {
+                // Compute CURRENT live segment index from wall clock!
+                let elapsed = max(0, Date().timeIntervalSince1970 - availabilityStart)
+                let liveEdgeNum = startNum + Int(floor(elapsed / durSec))
+                effectiveStart = max(startNum, liveEdgeNum - 8)
+            }
+            let count = isLive ? 10 : 80
             for i in 0..<count {
-                let num = startNum + i
+                let num = effectiveStart + i
                 let sPath = resolveTemplate(mediaTpl, repId: curRepId, bandwidth: curBandwidth, number: num, time: Int64(Double(num) * segDur))
                 if let u = resolveURL(sPath) {
                     segments.append(DashClearKeyProxy.SegmentEntry(url: u, durationSec: durSec, number: num))
@@ -1033,9 +1176,11 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
         }
 
         guard !segments.isEmpty else { return }
+        let finalSegs = isLive ? Array(segments.suffix(12)) : segments
         let safeId = curRepId.replacingOccurrences(of: "[^a-zA-Z0-9]", with: "_", options: .regularExpression)
         let track = DashClearKeyProxy.TrackConfig(
             id: "\(isVideo ? "v" : "a")_\(safeId)_\(videoTracks.count + audioTracks.count)",
+            repId: curRepId,
             isVideo: isVideo,
             width: curWidth,
             height: curHeight,
@@ -1043,11 +1188,22 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
             codecs: curCodecs,
             language: curLang,
             initURL: initURL,
-            segments: isLive ? Array(segments.suffix(12)) : segments,
+            segments: finalSegs,
             isLive: isLive,
-            targetDuration: avgDur
+            targetDuration: avgDur,
+            mediaSequence: finalSegs.first?.number ?? startNum
         )
         if isVideo { videoTracks.append(track) } else { audioTracks.append(track) }
+    }
+
+    private func parseIsoDuration(_ raw: String) -> TimeInterval? {
+        guard let regex = try? NSRegularExpression(pattern: "PT(?:(\\d+)M)?(?:([\\d.]+)S)?") else { return nil }
+        let ns = raw as NSString
+        guard let m = regex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let mins = m.range(at: 1).location != NSNotFound ? (Double(ns.substring(with: m.range(at: 1))) ?? 0) : 0
+        let secs = m.range(at: 2).location != NSNotFound ? (Double(ns.substring(with: m.range(at: 2))) ?? 0) : 0
+        let total = mins * 60 + secs
+        return total > 0 ? total : nil
     }
 
     private func resolveTemplate(_ tpl: String, repId: String, bandwidth: Int, number: Int, time: Int64) -> String {
@@ -1060,25 +1216,19 @@ final class DashManifestParser: NSObject, XMLParserDelegate {
             let ns = s as NSString
             if let m = regex.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) {
                 let width = Int(ns.substring(with: m.range(at: 1))) ?? 1
-                let formatted = String(format: "%0\(width)d", number)
-                s = ns.replacingCharacters(in: m.range, with: formatted)
+                s = ns.replacingCharacters(in: m.range, with: String(format: "%0\(width)d", number))
             }
         }
         return s
     }
 
     private func resolveURL(_ str: String) -> URL? {
-        if str.lowercased().hasPrefix("http://") || str.lowercased().hasPrefix("https://") {
-            return URL(string: str)
-        }
-        if let base = URL(string: mpdBaseURL) {
-            return URL(string: str, relativeTo: base)?.absoluteURL
-        }
+        if str.lowercased().hasPrefix("http://") || str.lowercased().hasPrefix("https://") { return URL(string: str) }
+        if let base = URL(string: mpdBaseURL) { return URL(string: str, relativeTo: base)?.absoluteURL }
         return URL(string: str, relativeTo: baseURL)?.absoluteURL
     }
 }
 
-// MARK: - Data Hex & Base64URL Helpers
 extension Data {
     static func fromHex(_ hex: String) -> Data? {
         let clean = hex.lowercased().replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1094,22 +1244,14 @@ extension Data {
         }
         return Data(bytes)
     }
-
-    var hexString: String {
-        map { String(format: "%02x", $0) }.joined()
-    }
-
+    var hexString: String { map { String(format: "%02x", $0) }.joined() }
     static func fromBase64URL(_ str: String) -> Data? {
         var b64 = str.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         let rem = b64.count % 4
         if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
         return Data(base64Encoded: b64)
     }
-
     func base64URLEncodedString() -> String {
-        base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+        base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
 }

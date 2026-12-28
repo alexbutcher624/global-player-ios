@@ -341,7 +341,7 @@ enum PipAspectRatio: String, Codable, CaseIterable, Identifiable {
 }
 
 enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
-    case loop, speed, eq, audioDelay, subDelay, aspect, snapshot, sleep, abRepeat, deinterlace, boost
+    case loop, speed, eq, audioDelay, subDelay, aspect, snapshot, sleep, abRepeat, deinterlace, boost, skipIntro, bookmark, floatingPip
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -356,6 +356,9 @@ enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
         case .abRepeat: return "A–B"
         case .deinterlace: return "Deint."
         case .boost: return "Boost"
+        case .skipIntro: return "+85s"
+        case .bookmark: return "Mark"
+        case .floatingPip: return "Mini PiP"
         }
     }
     var icon: String {
@@ -371,9 +374,12 @@ enum PlayerShortcut: String, Codable, CaseIterable, Identifiable {
         case .abRepeat: return "repeat.circle"
         case .deinterlace: return "line.3.horizontal.decrease"
         case .boost: return "speaker.wave.3.fill"
+        case .skipIntro: return "goforward.plus"
+        case .bookmark: return "bookmark.fill"
+        case .floatingPip: return "pip.enter"
         }
     }
-    static let defaultOrder: [PlayerShortcut] = [.loop, .speed, .eq, .aspect, .boost, .abRepeat, .snapshot, .sleep]
+    static let defaultOrder: [PlayerShortcut] = [.loop, .speed, .eq, .aspect, .boost, .abRepeat, .skipIntro, .bookmark, .snapshot, .sleep]
 }
 
 struct MediaItemModel: Identifiable, Codable, Hashable {
@@ -671,13 +677,49 @@ struct WatchPosition: Codable, Hashable {
     var updatedAt: TimeInterval
 }
 
+enum SubtitleColorPreset: String, Codable, CaseIterable, Identifiable {
+    case white, yellow, cyan, green
+    var id: String { rawValue }
+    var label: String { rawValue.capitalized }
+    var hex: UInt32 {
+        switch self {
+        case .white: return 0xFFFFFF
+        case .yellow: return 0xFFE14D
+        case .cyan: return 0x67E8F9
+        case .green: return 0x86EFAC
+        }
+    }
+}
+
+struct VideoBookmark: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var mediaId: String
+    var positionMs: Int64
+    var label: String
+    var createdAt: TimeInterval = Date().timeIntervalSince1970
+}
+
+struct XtreamAccountInfo: Codable, Hashable {
+    var status: String = ""
+    var expDateText: String = ""
+    var activeCons: String = "0"
+    var maxConnections: String = "1"
+}
+
+struct IndexedPlaylistItem: Identifiable, Hashable {
+    let item: PlaylistItem
+    let titleLower: String
+    let groupLower: String
+    var id: String { item.id }
+}
+
 struct AppConstants {
     static let developerCredit = "Developed by Gautam Jangid ."
     static let telegramHandle = "@Gautamkumar718"
     static let telegramDeepLink = "tg://resolve?domain=Gautamkumar718"
     static let telegramWebLink = "https://t.me/Gautamkumar718"
     static let legalDisclaimer = "Global Player is a media player only and does not provide any content."
-    static let appVersion = "3.0.0"
+    static let appVersion = "4.0.0"
     static let eqFrequencies: [String] = ["31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
 }
 

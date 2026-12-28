@@ -223,7 +223,7 @@ struct MiniPlayerBar: View {
     var onExpand: () -> Void
 
     var body: some View {
-        if let item = engine.currentItem, !store.isShowingVideoPlayer {
+        if let item = engine.currentItem, !store.isShowingVideoPlayer, !engine.isFloatingPip {
             VStack(spacing: 0) {
                 GeometryReader { geo in
                     let frac = engine.durationMs > 0 ? min(1, max(0, Double(engine.currentTimeMs) / Double(engine.durationMs))) : 0

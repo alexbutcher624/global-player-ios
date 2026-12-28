@@ -57,9 +57,18 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     @Published var abEndMs: Int64? = nil
     @Published var sleepRemainingSec: Int = 0
 
-    // Picture-in-Picture
+    // Picture-in-Picture (System PiP + Universal In-App Floating Mini-Video!)
     @Published var isPipActive: Bool = false
+    @Published var isFloatingPip: Bool = false
     @Published var canStartPip: Bool = false
+    @Published var sleepAtEndOfMedia: Bool = false
+
+    // Live Video Adjustments (Contrast, Brightness, Saturation, Gamma, Hue)
+    @Published var videoContrast: Float = 1.0
+    @Published var videoBrightness: Float = 1.0
+    @Published var videoSaturation: Float = 1.0
+    @Published var videoGamma: Float = 1.0
+    @Published var videoHue: Float = 0.0
 
     // Metadata
     @Published var videoSize: CGSize = .zero
@@ -153,16 +162,60 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
         }
     }
 
-    func startPip() {
-        guard activePipeline == .native else {
-            onToast?("PiP is available for native HD, ClearKey DASH & local videos.")
+    func startPip(store: AppStore? = nil) {
+        if activePipeline == .native, let pip = pipController, pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
             return
         }
-        guard let pip = pipController, pip.isPictureInPicturePossible else {
-            onToast?("Picture-in-Picture isn't ready yet.")
+        // If current stream is an Xtream/IPTV live channel with an .m3u8 alternate, promote to native for true Apple PiP!
+        if activePipeline == .universal,
+           let item = currentItem,
+           let alt = item.alternateUriString,
+           alt.lowercased().contains(".m3u8"),
+           let altUrl = URL(string: alt) {
+            onToast?("Enabling Picture-in-Picture…")
+            activePipeline = .native
+            universalCore.stop()
+            startNative(item: item, url: altUrl, resumeMs: item.isLive ? 0 : currentTimeMs, userAgent: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                if let pip = self?.pipController, pip.isPictureInPicturePossible {
+                    pip.startPictureInPicture()
+                } else {
+                    self?.isFloatingPip = true
+                    store?.isShowingVideoPlayer = false
+                }
+            }
             return
         }
-        pip.startPictureInPicture()
+        // Universal fallback: draggable in-app floating Mini-Video PiP works for EVERY format!
+        isFloatingPip = true
+        store?.isShowingVideoPlayer = false
+        onToast?("Mini PiP enabled — drag to move")
+    }
+
+    func applyVideoAdjustments() {
+        let isDefault = abs(videoContrast - 1.0) < 0.02 &&
+            abs(videoBrightness - 1.0) < 0.02 &&
+            abs(videoSaturation - 1.0) < 0.02 &&
+            abs(videoGamma - 1.0) < 0.02 &&
+            abs(videoHue) < 1.0
+        universalCore.adjustFilter.isEnabled = !isDefault
+        if !isDefault {
+            universalCore.adjustFilter.contrast.value = NSNumber(value: videoContrast)
+            universalCore.adjustFilter.brightness.value = NSNumber(value: videoBrightness)
+            universalCore.adjustFilter.saturation.value = NSNumber(value: videoSaturation)
+            universalCore.adjustFilter.gamma.value = NSNumber(value: videoGamma)
+            universalCore.adjustFilter.hue.value = NSNumber(value: videoHue)
+        }
+    }
+
+    func resetVideoAdjustments() {
+        videoContrast = 1.0
+        videoBrightness = 1.0
+        videoSaturation = 1.0
+        videoGamma = 1.0
+        videoHue = 0.0
+        universalCore.adjustFilter.isEnabled = false
     }
 
     func setPipAutoEnter(_ enabled: Bool) {
@@ -270,25 +323,34 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     }
 
     private func buildRetryChain(for item: MediaItemModel, primaryURL: URL, profile: PlaybackProfile) {
-        let primaryUA = item.httpHeaders["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/3.0)"
-        let initial = chooseInitialPipeline(for: item, url: primaryURL, profile: profile)
-        let secondary: ActivePipeline = (initial == .universal) ? .native : .universal
-
+        let primaryUA = item.httpHeaders["User-Agent"] ?? "IPTVSmartersPro/1.0 (iOS; GlobalPlayer/4.0)"
         var attempts: [RetryAttempt] = []
-        attempts.append(RetryAttempt(url: primaryURL, pipeline: initial, userAgent: primaryUA, label: "Primary"))
 
-        // If Xtream live stream has .ts <-> .m3u8 alternate, try it next!
-        if let altStr = item.alternateUriString, let altURL = URL(string: altStr) {
-            attempts.append(RetryAttempt(url: altURL, pipeline: .universal, userAgent: primaryUA, label: "Alternate format"))
-            attempts.append(RetryAttempt(url: altURL, pipeline: .native, userAgent: primaryUA, label: "Alternate HLS"))
+        // KEY PiP WIN: If this is an Xtream live channel whose primary URL is .ts and alternate is .m3u8,
+        // try .m3u8 on the native hardware pipeline FIRST so real Apple System PiP + Auto-PiP works!
+        if item.isLive,
+           item.httpHeaders.isEmpty,
+           profile != .compatibility,
+           primaryURL.pathExtension.lowercased() == "ts",
+           let altStr = item.alternateUriString,
+           altStr.lowercased().contains(".m3u8"),
+           let altM3u8 = URL(string: altStr) {
+            attempts.append(RetryAttempt(url: altM3u8, pipeline: .native, userAgent: primaryUA, label: "Native HLS (PiP)"))
+            attempts.append(RetryAttempt(url: primaryURL, pipeline: .universal, userAgent: primaryUA, label: "MPEG-TS"))
+            attempts.append(RetryAttempt(url: altM3u8, pipeline: .universal, userAgent: primaryUA, label: "HLS fallback"))
+        } else {
+            let initial = chooseInitialPipeline(for: item, url: primaryURL, profile: profile)
+            let secondary: ActivePipeline = (initial == .universal) ? .native : .universal
+            attempts.append(RetryAttempt(url: primaryURL, pipeline: initial, userAgent: primaryUA, label: "Primary"))
+            if let altStr = item.alternateUriString, let altURL = URL(string: altStr) {
+                attempts.append(RetryAttempt(url: altURL, pipeline: .native, userAgent: primaryUA, label: "Alternate HLS"))
+                attempts.append(RetryAttempt(url: altURL, pipeline: .universal, userAgent: primaryUA, label: "Alternate format"))
+            }
+            if item.drmInfo?.scheme != .fairplay {
+                attempts.append(RetryAttempt(url: primaryURL, pipeline: secondary, userAgent: primaryUA, label: "Secondary pipeline"))
+            }
         }
 
-        // Fallback to secondary decoder pipeline (skip universal for FairPlay)
-        if item.drmInfo?.scheme != .fairplay {
-            attempts.append(RetryAttempt(url: primaryURL, pipeline: secondary, userAgent: primaryUA, label: "Secondary pipeline"))
-        }
-
-        // For remote HTTP/HTTPS IPTV streams, retry with common IPTV User-Agents
         if item.isRemote && (primaryURL.scheme?.lowercased().hasPrefix("http") == true) {
             attempts.append(RetryAttempt(url: primaryURL, pipeline: .universal, userAgent: "VLC/3.0.20 LibVLC/3.0.20", label: "Compat UA"))
         }
@@ -814,6 +876,12 @@ final class MediaPlayerEngine: NSObject, ObservableObject {
     }
 
     @objc private func handleNativeEnded() {
+        if sleepAtEndOfMedia {
+            sleepAtEndOfMedia = false
+            pause()
+            onToast?("Sleep timer paused at end of video")
+            return
+        }
         if loopMode == .one {
             seek(toMs: 0)
             play()
@@ -906,7 +974,10 @@ extension MediaPlayerEngine: VLCMediaPlayerDelegate {
                 self.bufferingDebounceTask?.cancel()
                 self.isBuffering = false
                 self.isPlaying = false
-                if self.loopMode == .one {
+                if self.sleepAtEndOfMedia {
+                    self.sleepAtEndOfMedia = false
+                    self.onToast?("Sleep timer paused at end of video")
+                } else if self.loopMode == .one {
                     self.universalCore.stop()
                     self.universalCore.play()
                 } else {

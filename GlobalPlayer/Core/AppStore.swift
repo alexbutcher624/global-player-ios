@@ -39,10 +39,13 @@ final class AppStore: ObservableObject {
     @Published var gestureBrightnessEnabled: Bool { didSet { save() } }
     @Published var gestureVolumeEnabled: Bool { didSet { save() } }
     @Published var gestureSeekEnabled: Bool { didSet { save() } }
+    @Published var doubleTapSeekEnabled: Bool { didSet { save() } }
     @Published var longPress2xEnabled: Bool { didSet { save() } }
     @Published var pinSubtitlesOutsideZoom: Bool { didSet { save() } }
     @Published var subtitleFontSize: Double { didSet { save() } }
     @Published var subtitleBgOpacity: Double { didSet { save() } }
+    @Published var subtitleColorPreset: SubtitleColorPreset { didSet { save() } }
+    @Published var subtitleBottomPadding: Double { didSet { save() } }
     @Published var eqBands: [Float] { didSet { save() } }
     @Published var eqPreampDb: Float { didSet { save() } }
     @Published var eqPresetName: String { didSet { save() } }
@@ -61,6 +64,7 @@ final class AppStore: ObservableObject {
     @Published var videoSortField: SortField { didSet { save() } }
     @Published var videoSortAscending: Bool { didSet { save() } }
     @Published var iptvLayoutMode: LayoutMode { didSet { save() } }
+    @Published var iptvSortAZ: Bool { didSet { save() } }
     @Published var autoScanPhotos: Bool { didSet { save() } }
     @Published var autoScanMusicLibrary: Bool { didSet { save() } }
 
@@ -77,8 +81,15 @@ final class AppStore: ObservableObject {
     @Published var networkLocations: [NetworkLocation] = [] { didSet { save() } }
     @Published var iptvSources: [IptvSource] = [] { didSet { save() } }
     @Published var activeIptvSourceId: String? = nil { didSet { save() } }
-    @Published var iptvItems: [PlaylistItem] = []
+    @Published var iptvItems: [PlaylistItem] = [] {
+        didSet { rebuildSearchIndex(for: iptvItems) }
+    }
+    var indexedIptvItems: [IndexedPlaylistItem] = []
     @Published var iptvFavorites: Set<String> = [] { didSet { save() } }
+    @Published var hiddenIptvGroups: Set<String> = [] { didSet { save() } }
+    @Published var recentChannels: [PlaylistItem] = [] { didSet { save() } }
+    @Published var bookmarks: [VideoBookmark] = [] { didSet { save() } }
+    @Published var xtreamAccountInfo: [String: XtreamAccountInfo] = [:] { didSet { save() } }
     @Published var epgSources: [EpgSource] = [] { didSet { save() } }
     @Published var epgEntries: [EpgEntry] = []
     @Published var recentStreams: [RecentStream] = [] { didSet { save() } }
@@ -132,10 +143,13 @@ final class AppStore: ObservableObject {
         var gestureBrightnessEnabled: Bool = true
         var gestureVolumeEnabled: Bool = true
         var gestureSeekEnabled: Bool = true
+        var doubleTapSeekEnabled: Bool = true
         var longPress2xEnabled: Bool = true
         var pinSubtitlesOutsideZoom: Bool = true
         var subtitleFontSize: Double = 18
         var subtitleBgOpacity: Double = 0.55
+        var subtitleColorPreset: SubtitleColorPreset = .white
+        var subtitleBottomPadding: Double = 38
         var eqBands: [Float] = Array(repeating: 0, count: 10)
         var eqPreampDb: Float = 0
         var eqPresetName: String = "Flat"
@@ -150,6 +164,7 @@ final class AppStore: ObservableObject {
         var videoSortField: SortField = .dateAdded
         var videoSortAscending: Bool = false
         var iptvLayoutMode: LayoutMode = .list
+        var iptvSortAZ: Bool = false
         var autoScanPhotos: Bool = true
         var autoScanMusicLibrary: Bool = true
         var linkedFolders: [LinkedFolderBookmark] = []
@@ -157,6 +172,10 @@ final class AppStore: ObservableObject {
         var iptvSources: [IptvSource] = []
         var activeIptvSourceId: String? = nil
         var iptvFavorites: [String] = []
+        var hiddenIptvGroups: [String] = []
+        var recentChannels: [PlaylistItem] = []
+        var bookmarks: [VideoBookmark] = []
+        var xtreamAccountInfo: [String: XtreamAccountInfo] = [:]
         var epgSources: [EpgSource] = []
         var recentStreams: [RecentStream] = []
         var watchPositions: [String: WatchPosition] = [:]
@@ -193,10 +212,13 @@ final class AppStore: ObservableObject {
         self.gestureBrightnessEnabled = s.gestureBrightnessEnabled
         self.gestureVolumeEnabled = s.gestureVolumeEnabled
         self.gestureSeekEnabled = s.gestureSeekEnabled
+        self.doubleTapSeekEnabled = s.doubleTapSeekEnabled
         self.longPress2xEnabled = s.longPress2xEnabled
         self.pinSubtitlesOutsideZoom = s.pinSubtitlesOutsideZoom
         self.subtitleFontSize = s.subtitleFontSize
         self.subtitleBgOpacity = s.subtitleBgOpacity
+        self.subtitleColorPreset = s.subtitleColorPreset
+        self.subtitleBottomPadding = s.subtitleBottomPadding
         self.eqBands = s.eqBands.count == 10 ? s.eqBands : Array(repeating: 0, count: 10)
         self.eqPreampDb = s.eqPreampDb
         self.eqPresetName = s.eqPresetName
@@ -211,6 +233,7 @@ final class AppStore: ObservableObject {
         self.videoSortField = s.videoSortField
         self.videoSortAscending = s.videoSortAscending
         self.iptvLayoutMode = s.iptvLayoutMode
+        self.iptvSortAZ = s.iptvSortAZ
         self.autoScanPhotos = s.autoScanPhotos
         self.autoScanMusicLibrary = s.autoScanMusicLibrary
         self.linkedFolders = s.linkedFolders
@@ -218,6 +241,10 @@ final class AppStore: ObservableObject {
         self.iptvSources = s.iptvSources
         self.activeIptvSourceId = s.activeIptvSourceId
         self.iptvFavorites = Set(s.iptvFavorites)
+        self.hiddenIptvGroups = Set(s.hiddenIptvGroups)
+        self.recentChannels = s.recentChannels
+        self.bookmarks = s.bookmarks
+        self.xtreamAccountInfo = s.xtreamAccountInfo
         self.epgSources = s.epgSources
         self.recentStreams = s.recentStreams
         self.watchPositions = s.watchPositions
@@ -259,10 +286,13 @@ final class AppStore: ObservableObject {
             gestureBrightnessEnabled: gestureBrightnessEnabled,
             gestureVolumeEnabled: gestureVolumeEnabled,
             gestureSeekEnabled: gestureSeekEnabled,
+            doubleTapSeekEnabled: doubleTapSeekEnabled,
             longPress2xEnabled: longPress2xEnabled,
             pinSubtitlesOutsideZoom: pinSubtitlesOutsideZoom,
             subtitleFontSize: subtitleFontSize,
             subtitleBgOpacity: subtitleBgOpacity,
+            subtitleColorPreset: subtitleColorPreset,
+            subtitleBottomPadding: subtitleBottomPadding,
             eqBands: eqBands,
             eqPreampDb: eqPreampDb,
             eqPresetName: eqPresetName,
@@ -277,6 +307,7 @@ final class AppStore: ObservableObject {
             videoSortField: videoSortField,
             videoSortAscending: videoSortAscending,
             iptvLayoutMode: iptvLayoutMode,
+            iptvSortAZ: iptvSortAZ,
             autoScanPhotos: autoScanPhotos,
             autoScanMusicLibrary: autoScanMusicLibrary,
             linkedFolders: linkedFolders,
@@ -284,6 +315,10 @@ final class AppStore: ObservableObject {
             iptvSources: iptvSources,
             activeIptvSourceId: activeIptvSourceId,
             iptvFavorites: Array(iptvFavorites),
+            hiddenIptvGroups: Array(hiddenIptvGroups),
+            recentChannels: recentChannels,
+            bookmarks: bookmarks,
+            xtreamAccountInfo: xtreamAccountInfo,
             epgSources: epgSources,
             recentStreams: recentStreams,
             watchPositions: watchPositions,
@@ -295,6 +330,46 @@ final class AppStore: ObservableObject {
         if let data = try? JSONEncoder().encode(state) {
             UserDefaults.standard.set(data, forKey: defaultsKey)
         }
+    }
+
+    private func rebuildSearchIndex(for items: [PlaylistItem]) {
+        Task.detached(priority: .utility) { [weak self] in
+            let indexed = items.map {
+                IndexedPlaylistItem(
+                    item: $0,
+                    titleLower: $0.title.lowercased(),
+                    groupLower: $0.group.lowercased()
+                )
+            }
+            await MainActor.run {
+                self?.indexedIptvItems = indexed
+            }
+        }
+    }
+
+    func recordRecentChannel(_ ch: PlaylistItem) {
+        recentChannels.removeAll { $0.id == ch.id }
+        recentChannels.insert(ch, at: 0)
+        recentChannels = Array(recentChannels.prefix(20))
+    }
+
+    func toggleHideGroup(_ group: String) {
+        if hiddenIptvGroups.contains(group) { hiddenIptvGroups.remove(group) }
+        else { hiddenIptvGroups.insert(group) }
+    }
+
+    func addBookmark(mediaId: String, positionMs: Int64, label: String = "") {
+        let lbl = label.isEmpty ? "Moment at \(Formatters.duration(positionMs))" : label
+        bookmarks.insert(VideoBookmark(mediaId: mediaId, positionMs: positionMs, label: lbl), at: 0)
+        showToast("Bookmarked \(Formatters.duration(positionMs))")
+    }
+
+    func removeBookmark(_ id: String) {
+        bookmarks.removeAll { $0.id == id }
+    }
+
+    func bookmarksFor(mediaId: String) -> [VideoBookmark] {
+        bookmarks.filter { $0.mediaId == mediaId }.sorted { $0.positionMs < $1.positionMs }
     }
 
     func showToast(_ message: String) {

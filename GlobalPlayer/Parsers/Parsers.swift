@@ -500,6 +500,29 @@ enum XtreamClient {
         return out.sorted { ($0.season, $0.episodeNum) < ($1.season, $1.episodeNum) }
     }
 
+    static func fetchAccountInfo(source: IptvSource, session: URLSession) async -> XtreamAccountInfo? {
+        let base = normalizeBaseURL(source.urlOrPath)
+        let u = source.username.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.username
+        let p = source.password.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? source.password
+        guard let url = URL(string: "\(base)/player_api.php?username=\(u)&password=\(p)") else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("IPTVSmartersPro/1.0 (iOS; GlobalPlayer/4.0)", forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await session.data(for: req),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let info = root["user_info"] as? [String: Any] else { return nil }
+        let status = stringVal(info["status"])
+        let activeCons = stringVal(info["active_cons"])
+        let maxCons = stringVal(info["max_connections"])
+        let expRaw = stringVal(info["exp_date"])
+        var expText = "Unlimited"
+        if let ts = Double(expRaw), ts > 1_000_000 {
+            let df = DateFormatter()
+            df.dateStyle = .medium
+            expText = df.string(from: Date(timeIntervalSince1970: ts))
+        }
+        return XtreamAccountInfo(status: status, expDateText: expText, activeCons: activeCons, maxConnections: maxCons)
+    }
+
     private static func fetchDictArray(_ urlStr: String, session: URLSession) async -> [[String: Any]] {
         guard let url = URL(string: urlStr) else { return [] }
         var req = URLRequest(url: url)

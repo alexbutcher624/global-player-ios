@@ -29,16 +29,23 @@ struct IptvView: View {
     }
 
     private var groups: [String] {
-        ["All"] + Set(kindItems.map { $0.group }).sorted()
+        ["All"] + Set(kindItems.map { $0.group }).filter { !store.hiddenIptvGroups.contains($0) }.sorted()
     }
 
     private var displayedItems: [PlaylistItem] {
-        let filtered = selectedGroup == "All" ? kindItems : kindItems.filter { $0.group == selectedGroup }
+        var filtered = selectedGroup == "All"
+            ? kindItems.filter { !store.hiddenIptvGroups.contains($0.group) }
+            : kindItems.filter { $0.group == selectedGroup }
+        if store.iptvSortAZ {
+            filtered.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
         return Array(filtered.prefix(pageLimit))
     }
 
     private var totalFilteredCount: Int {
-        selectedGroup == "All" ? kindItems.count : kindItems.filter { $0.group == selectedGroup }.count
+        selectedGroup == "All"
+            ? kindItems.filter { !store.hiddenIptvGroups.contains($0.group) }.count
+            : kindItems.filter { $0.group == selectedGroup }.count
     }
 
     var body: some View {
@@ -74,12 +81,54 @@ struct IptvView: View {
                         }
                     }
 
+                    // Xtream Account Info Bar (real expiry & connections!)
+                    if let src = activeSource, src.type == .xtream, let info = store.xtreamAccountInfo[src.id] {
+                        HStack(spacing: 10) {
+                            Circle().fill(info.status.lowercased() == "active" ? p.success : p.warning).frame(width: 7, height: 7)
+                            Text(info.status.isEmpty ? "Connected" : info.status)
+                                .font(GpFont.bold(11.5)).foregroundColor(p.textPrimary)
+                            Text("· Exp: \(info.expDateText)").font(GpFont.medium(11.5)).foregroundColor(p.textSecondary)
+                            Spacer()
+                            Text("\(info.activeCons)/\(info.maxConnections) conn").font(GpFont.semibold(11)).foregroundColor(p.accent)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(p.surface).clipShape(Capsule())
+                        .padding(.horizontal, 16)
+                    }
+
+                    // Recently Watched Channels Quick-Zap Strip
+                    if !store.recentChannels.isEmpty && !store.iptvItems.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(store.recentChannels.prefix(10)) { ch in
+                                    Button { openItem(ch) } label: {
+                                        HStack(spacing: 6) {
+                                            Circle().fill(p.liveRed).frame(width: 6, height: 6)
+                                            Text(ch.title).font(GpFont.semibold(11.5)).foregroundColor(p.textPrimary).lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 11).padding(.vertical, 6)
+                                        .background(p.surface).clipShape(Capsule())
+                                    }.buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+
                     if !store.iptvItems.isEmpty {
                         HStack(spacing: 8) {
                             GpPillChip(title: "Live", selected: selectedKind == .live) { selectedKind = .live; selectedGroup = "All"; pageLimit = 120 }
                             GpPillChip(title: "Movies", selected: selectedKind == .movie) { selectedKind = .movie; selectedGroup = "All"; pageLimit = 120 }
                             GpPillChip(title: "Series", selected: selectedKind == .series) { selectedKind = .series; selectedGroup = "All"; pageLimit = 120 }
                             Spacer()
+                            GpIconCircleButton(
+                                icon: store.iptvSortAZ ? "textformat.abc" : "line.3.horizontal",
+                                size: 34,
+                                tint: store.iptvSortAZ ? p.accent : p.textSecondary
+                            ) {
+                                store.iptvSortAZ.toggle()
+                                store.showToast(store.iptvSortAZ ? "Sorted A–Z" : "Playlist Order")
+                            }
                             GpIconCircleButton(
                                 icon: store.iptvLayoutMode == .list ? "square.grid.2x2" : "list.bullet",
                                 size: 34
@@ -100,10 +149,27 @@ struct IptvView: View {
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 7) {
-                                ForEach(groups.prefix(40), id: \.self) { grp in
+                                ForEach(groups.prefix(50), id: \.self) { grp in
                                     GpPillChip(title: grp, selected: selectedGroup == grp) {
                                         selectedGroup = grp
                                         pageLimit = 120
+                                    }
+                                    .contextMenu {
+                                        if grp != "All" {
+                                            Button(role: .destructive) {
+                                                store.toggleHideGroup(grp)
+                                                if selectedGroup == grp { selectedGroup = "All" }
+                                            } label: {
+                                                Label("Hide \"\(grp)\"", systemImage: "eye.slash")
+                                            }
+                                        }
+                                        if !store.hiddenIptvGroups.isEmpty {
+                                            Button {
+                                                store.hiddenIptvGroups.removeAll()
+                                            } label: {
+                                                Label("Show All Hidden Groups", systemImage: "eye")
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -323,6 +389,7 @@ struct IptvView: View {
         if item.kind == .series {
             selectedSeries = item
         } else {
+            store.recordRecentChannel(item)
             let queue = displayedItems.filter { $0.kind != .series }.map { $0.toMediaItem() }
             store.openVideo(item.toMediaItem(), queue: queue)
         }
@@ -341,6 +408,9 @@ struct IptvView: View {
                     preferredExt: source.preferredLiveExt == .auto ? store.xtreamLiveExt : source.preferredLiveExt
                 )
                 store.saveIptvCache(sourceId: source.id, items: items)
+                if let acct = await XtreamClient.fetchAccountInfo(source: source, session: session) {
+                    store.xtreamAccountInfo[source.id] = acct
+                }
                 store.showToast("Loaded \(items.count) items")
             case .stalker:
                 let (items, endpoint) = try await StalkerClient.fetchAll(source: source, session: session)
